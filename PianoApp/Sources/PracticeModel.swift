@@ -3,6 +3,21 @@ import Observation
 import OSLog
 import PianoCore
 
+/// What the microphone does for the practice screen: the Microphone row's caption and `mic=` in the
+/// test state. The raw value is the test state's word.
+enum MicrophoneStatus: String, Sendable, Equatable {
+    /// No microphone in this launch (`-uitest` without `-mic on` or `-mic test`).
+    case noMicrophone = "none"
+    /// The Microphone switch is off.
+    case off
+    /// A piano is connected: its keys come by cable.
+    case piano
+    case asking
+    case listening
+    case denied
+    case unavailable
+}
+
 /// All UI state of the practice screen. Every practice rule lives in `PracticeSession`;
 /// this class only feeds it time, key presses and settings, and keeps what the screen needs to
 /// draw: which keys are held, which flashed red, which the app is sounding, and whether the song
@@ -173,7 +188,7 @@ final class PracticeModel {
     let sheetFiles: SheetFiles?
     /// What the sheet music page answered to loading the score; nil until it answered.
     private(set) var sheetLoad: SheetLoadResult?
-    /// Key-down events received from the key inputs (on-screen keyboard and piano), for the UI tests.
+    /// Key-down events received from the key inputs (on-screen keyboard, piano and microphone), for the UI tests.
     private(set) var keyDownCount = 0
     /// Red flashes started (one per wrong key), for the UI tests: a flash is shorter than one tap of
     /// the UI tests takes, so they cannot always see it while it lasts.
@@ -217,10 +232,31 @@ final class PracticeModel {
     /// True from opening the song until the player starts it (the Start button, play or restart).
     /// The song stands still meanwhile and keys are not judged.
     private(set) var awaitingStart: Bool
+    /// The Microphone switch: the microphone listens while no piano is connected. Whole app; a
+    /// launch option wins for that launch.
+    private(set) var microphoneOn: Bool
+    /// The microphone is wanted now: between `start()` and `stop()`, in the foreground, the switch
+    /// on, no piano connected, and there is a microphone (the app's, or `-mic test`'s).
+    /// Written only when it changes.
+    private(set) var microphoneWanted = false
+    /// The last set given to the microphone's `setExpected` (under `-mic test`, the set it would have
+    /// been given). Written only when it changes.
+    private(set) var microphoneExpected: Set<Int> = []
+    /// Key-downs that came from the microphone (under `-mic test`, on-screen keys while it is wanted),
+    /// for the UI tests.
+    private(set) var micKeyCount = 0
 
     @ObservationIgnored let onScreenInput = OnScreenKeyInput()
     @ObservationIgnored private let output: any NoteOutput
     @ObservationIgnored private let pianoInput: (any KeyInput)?
+    @ObservationIgnored private let microphone: (any MicrophoneInput)?
+    @ObservationIgnored private let pianoIsConnected: @MainActor () -> Bool
+    /// `-mic test`: no audio; while the microphone is wanted, on-screen keys count as heard by it.
+    @ObservationIgnored private let testMicrophone: Bool
+    /// Between `start()` and `stop()`.
+    @ObservationIgnored private var isRunning = false
+    /// The app is in the foreground (`setInForeground`).
+    @ObservationIgnored private var isInForeground = true
     @ObservationIgnored private let preferences: PracticePreferences
     @ObservationIgnored private let autohit: Bool
     @ObservationIgnored private let autohitSkip: Int?
@@ -237,7 +273,7 @@ final class PracticeModel {
     private static let log = Logger(subsystem: "app.pianolearning.ipad", category: "practice")
 
     /// The key inputs wired to this model: the on-screen keyboard and, when given, the piano.
-    /// Both go through the same `keyDown` / `keyUp`.
+    /// Both go through the same `keyDown` / `keyUp`. The microphone is wired on its own.
     private var inputs: [any KeyInput] {
         if let pianoInput { return [onScreenInput, pianoInput] }
         return [onScreenInput]
@@ -246,6 +282,7 @@ final class PracticeModel {
     /// The starting choices are the remembered ones for `songID`, with the launch options on top.
     /// Nothing is saved here: a launch option lasts for that launch only.
     /// `sheet` is where the song's sheet music files are, when it has some.
+    /// `microphone` listens while no piano is connected; `pianoIsConnected` tells whether one is.
     init(
         song: Song,
         songID: String? = nil,
@@ -253,7 +290,9 @@ final class PracticeModel {
         options: LaunchOptions = LaunchOptions(),
         output: any NoteOutput = NullNoteOutput(),
         pianoInput: (any KeyInput)? = nil,
-        preferences: PracticePreferences = PracticePreferences()
+        preferences: PracticePreferences = PracticePreferences(),
+        microphone: (any MicrophoneInput)? = nil,
+        pianoIsConnected: @escaping @MainActor () -> Bool = { false }
     ) {
         self.song = song
         self.songID = songID
@@ -261,6 +300,10 @@ final class PracticeModel {
         self.output = output
         self.pianoInput = pianoInput
         self.preferences = preferences
+        self.microphone = microphone
+        self.pianoIsConnected = pianoIsConnected
+        self.testMicrophone = options.micTest
+        self.microphoneOn = options.mic ?? preferences.usesMicrophone()
         self.autohit = options.autohit
         self.autohitSkip = options.autohitSkip
         self.noteStarts = song.notes.map(\.start)
@@ -310,26 +353,34 @@ final class PracticeModel {
 
     // MARK: Running
 
-    /// Starts the frame clock and the key inputs. Called when the screen appears.
+    /// Starts the frame clock and the key inputs. Called when the screen appears. The microphone gets
+    /// a handler of its own, so its keys are known to be heard ones.
     func start() {
         lastTimestamp = nil
-        for input in inputs {
-            input.start { [weak self] event in self?.handle(event) }
-        }
+        onScreenInput.start { [weak self] event in self?.handleOnScreen(event) }
+        pianoInput?.start { [weak self] event in self?.handle(event, heard: false) }
+        microphone?.start { [weak self] event in self?.handle(event, heard: true) }
         frameClock.start { [weak self] timestamp in self?.frame(timestamp: timestamp) }
+        isRunning = true
+        refreshMicrophone()
     }
 
     /// Stops everything the model started, silences the output and clears the keys the app lit.
     /// Called when the screen goes.
     func stop() {
         frameClock.stop()
+        isRunning = false
+        refreshMicrophone()
         for input in inputs { input.stop() }
+        microphone?.stop()
         silenceOutput()
         autoLit = [:]
     }
 
     /// One screen refresh. `timestamp` is real time in seconds.
     func frame(timestamp: Double) {
+        // After everything this frame changed, also on the early return below.
+        defer { refreshMicrophone() }
         let elapsed = lastTimestamp.map { min(max(timestamp - $0, 0), Self.maxFrameStep) } ?? 0
         lastTimestamp = timestamp
         clock = timestamp
@@ -387,6 +438,13 @@ final class PracticeModel {
         autoLit = [:]
         // Also forgets the wrong keys so far.
         cancelCountdown()
+    }
+
+    /// The app came to the foreground (`true`, scene phase `.active`) or went to the background
+    /// (`false`). The microphone listens only in the foreground.
+    func setInForeground(_ value: Bool) {
+        isInForeground = value
+        refreshMicrophone()
     }
 
     func restart() {
@@ -606,6 +664,13 @@ final class PracticeModel {
         if !value { releaseHeldKeys() }
     }
 
+    /// Switches the microphone on or off and remembers the choice for the whole app.
+    func setMicrophoneOn(_ value: Bool) {
+        microphoneOn = value
+        preferences.setUsesMicrophone(value)
+        refreshMicrophone()
+    }
+
     /// Shows the falling notes or the sheet music, and remembers the choice for the whole app.
     /// A song without sheet files stays on the keys.
     func setDisplay(_ newDisplay: NotesDisplay) {
@@ -634,12 +699,15 @@ final class PracticeModel {
 
     // MARK: Key presses
 
-    func keyDown(_ midi: Int) {
+    /// `heard`: the microphone heard the key. It is judged like any other, but a wrong one never
+    /// counts towards a rewind (a microphone mishears now and then).
+    func keyDown(_ midi: Int, heard: Bool = false) {
         presses[midi] = KeyPress()
         // During the countdown, before the song was started, while it is paused and while a finger
         // drags through it, the key lights up but is not judged: no hit, no wrong, no mistake.
+        // (`keysAreJudged` is the same four conditions.)
         guard countdownEnds == nil, !awaitingStart, isPlaying, !isScrubbing else { return }
-        apply(session.keyDown(midi), from: .keys)
+        apply(session.keyDown(midi), from: heard ? .heardKey : .keys)
     }
 
     func keyUp(_ midi: Int) {
@@ -647,13 +715,76 @@ final class PracticeModel {
         apply(session.keyUp(midi), from: .keys)
     }
 
-    private func handle(_ event: KeyEvent) {
+    /// A key event from an input; `heard`: it came from the microphone.
+    private func handle(_ event: KeyEvent, heard: Bool) {
         switch event {
         case let .down(midi):
             keyDownCount += 1
-            keyDown(midi)
+            if heard { micKeyCount += 1 }
+            keyDown(midi, heard: heard)
         case let .up(midi): keyUp(midi)
         }
+        refreshExpectedKeys()
+    }
+
+    /// `-mic test`: while the microphone is wanted, the on-screen keys stand in for it.
+    private func handleOnScreen(_ event: KeyEvent) {
+        handle(event, heard: testMicrophone && microphoneWanted)
+    }
+
+    // MARK: Microphone
+
+    /// How many steps ahead the microphone's listener is told about.
+    static let expectedSteps = 2
+
+    /// What the Microphone row says and the test state reads; the first that holds wins.
+    var microphoneStatus: MicrophoneStatus {
+        if microphone == nil && !testMicrophone { return .noMicrophone }
+        if !microphoneOn { return .off }
+        if pianoIsConnected() { return .piano }
+        if testMicrophone { return microphoneWanted ? .listening : .asking }
+        switch microphone?.state ?? .idle {
+        // Idle while wanted: the question or the start is still to come.
+        case .idle, .asking: return .asking
+        case .listening: return .listening
+        case .denied: return .denied
+        case .unavailable: return .unavailable
+        }
+    }
+
+    /// Keys are judged now: no countdown, the song was started, it plays, no finger drags through
+    /// it. The same four conditions as the guard in `keyDown`.
+    private var keysAreJudged: Bool {
+        countdownEnds == nil && !awaitingStart && isPlaying && !isScrubbing
+    }
+
+    /// Works out whether the microphone is wanted and tells it only when that changed; then the
+    /// keys it expects. Called by `start()`, `stop()`, every frame, the switch and the scene phase.
+    private func refreshMicrophone() {
+        let wanted = isRunning && isInForeground && microphoneOn && !pianoIsConnected()
+            && (microphone != nil || testMicrophone)
+        guard wanted != microphoneWanted else {
+            refreshExpectedKeys()
+            return
+        }
+        microphoneWanted = wanted
+        if wanted {
+            // Told once as listening becomes wanted, before it starts.
+            refreshExpectedKeys(always: true)
+            microphone?.setListening(true)
+        } else {
+            microphone?.setListening(false)
+            refreshExpectedKeys()
+        }
+    }
+
+    /// The keys of the next `expectedSteps` steps while the microphone is wanted and keys are judged,
+    /// otherwise none. Sent only when the set changed (or `always`).
+    private func refreshExpectedKeys(always: Bool = false) {
+        let keys = microphoneWanted && keysAreJudged ? session.expectedKeys(steps: Self.expectedSteps) : []
+        guard always || keys != microphoneExpected else { return }
+        if keys != microphoneExpected { microphoneExpected = keys }
+        microphone?.setExpected(keys)
     }
 
     // MARK: Sheet music
@@ -756,6 +887,8 @@ final class PracticeModel {
         case time
         /// A key press.
         case keys
+        /// A key press the microphone heard: as `keys`, but its wrong keys never count towards a rewind.
+        case heardKey
         /// A seek, a restart or a settings change: the engine stopped everything it was sounding.
         case reset
     }
@@ -798,7 +931,8 @@ final class PracticeModel {
                 wrongFlashEnds[midi] = clock + Self.wrongFlashDuration
                 wrongFlashesStarted += 1
                 noteSlip(.wrong, songTime: session.songTime, noteIndex: nil)
-                if rewindFrom == nil, rewindIsArmed {
+                // A wrong key the microphone heard flashes and counts, but may be misheard: never a rewind.
+                if rewindFrom == nil, rewindIsArmed, source != .heardKey {
                     rewindFrom = mistakes.recordWrong(at: clock, songTime: session.songTime)
                 }
             case let .offTime(noteIndex, offset):
@@ -806,8 +940,9 @@ final class PracticeModel {
                 let midi = song.notes[noteIndex].midi
                 offTimeFlashEnds[midi] = clock + Self.wrongFlashDuration
                 noteOffTime(noteIndex: noteIndex, offset: offset)
-                // It counts towards a rewind exactly as a wrong key does.
-                if rewindFrom == nil, rewindIsArmed {
+                // It counts towards a rewind exactly as a wrong key does (and, like a wrong key, not
+                // when the microphone heard it).
+                if rewindFrom == nil, rewindIsArmed, source != .heardKey {
                     rewindFrom = mistakes.recordWrong(at: clock, songTime: session.songTime)
                 }
             case let .missed(noteIndex):
@@ -1137,6 +1272,9 @@ extension PracticeModel {
             ("rewinds", "\(rewindCount)"),
             ("started", awaitingStart ? "false" : "true"),
             ("landing", lastLanding.map { String(format: "%.3f", $0) } ?? "-"),
+            ("mic", microphoneStatus.rawValue),
+            ("micExpected", microphoneExpected.isEmpty ? "-" : microphoneExpected.sorted().map(String.init).joined(separator: ",")),
+            ("micKeys", "\(micKeyCount)"),
             ("early", "\(current.earlyCount)"),
             ("late", "\(current.lateCount)"),
             ("slips", "\(slips.count)"),

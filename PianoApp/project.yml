@@ -55,6 +55,8 @@ targets:
         INFOPLIST_KEY_UIRequiresFullScreen: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        # Without this sentence the app exits the moment it touches the microphone.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Piano listens to your piano through the microphone when no cable is connected. The sound is not recorded or sent anywhere."
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
 

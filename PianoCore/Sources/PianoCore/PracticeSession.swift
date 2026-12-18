@@ -199,6 +199,78 @@ public struct PracticeSession: Sendable {
         statuses.indices.contains(index) ? statuses[index] : .past
     }
 
+    /// The MIDI numbers the player has to press in the next `count` steps (what a listener is told
+    /// to expect). Read-only: it changes nothing.
+    ///
+    /// - A step counts when it still holds a note the player has not played (`.upcoming`), and only
+    ///   those notes' keys are returned. Only the hand(s) the player plays.
+    /// - `.wait` and `.pace`: counting starts at the step the song waits for or slides to.
+    /// - `.inTime`: counting starts at the first step holding an `.upcoming` note that starts at or
+    ///   after `songTime` minus the hit window (0.15 s), so a note just missed drops out.
+    /// - `.listen`, a finished session, or `count <= 0`: the empty set.
+    /// - With a usable loop, steps starting at or after its end never count. When fewer than `count`
+    ///   steps are left before the loop's end, the rest are the first steps starting at or after the
+    ///   loop's start, whatever their status (they are played again after the wrap), stopping before
+    ///   the first step already counted.
+    public func expectedKeys(steps count: Int) -> Set<Int> {
+        guard count > 0, !isFinished else { return [] }
+        let first: Int
+        switch settings.mode {
+        case .listen:
+            return []
+        case .wait, .pace:
+            first = stepCursor
+        case .inTime:
+            // The same bound a press is judged against (`keyDownInTime`).
+            let from = songTime - Tuning.hitWindow - Tuning.epsilon
+            // Steps are sorted by start and a step's notes start at most `stepGrouping` after it, so
+            // no step starting before `from - stepGrouping` can hold a note at or after `from`.
+            var low = 0
+            var high = steps.count
+            while low < high {
+                let mid = (low + high) / 2
+                if steps[mid].start < from - Tuning.stepGrouping - Tuning.epsilon {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            var index = low
+            while index < steps.count, !steps[index].noteIndices.contains(where: {
+                statuses[$0] == .upcoming && song.notes[$0].start >= from
+            }) {
+                index += 1
+            }
+            first = index
+        }
+        let loop = effectiveLoop?.range
+        let end = loop?.upperBound ?? .infinity
+        var keys = Set<Int>()
+        var counted = 0
+        var firstCounted: Int?
+        var index = first
+        while counted < count, index < steps.count, steps[index].start < end {
+            let upcoming = steps[index].noteIndices.filter { statuses[$0] == .upcoming }
+            if !upcoming.isEmpty {
+                for noteIndex in upcoming { keys.insert(song.notes[noteIndex].midi) }
+                counted += 1
+                if firstCounted == nil { firstCounted = index }
+            }
+            index += 1
+        }
+        // After the wrap: the loop's first steps, played again whatever their status now.
+        if let loop, counted < count {
+            let stop = firstCounted ?? steps.count
+            var wrapped = steps.firstIndex { $0.start >= loop.lowerBound } ?? steps.count
+            while counted < count, wrapped < stop, wrapped < steps.count, steps[wrapped].start < end {
+                for noteIndex in steps[wrapped].noteIndices { keys.insert(song.notes[noteIndex].midi) }
+                counted += 1
+                wrapped += 1
+            }
+        }
+        return keys
+    }
+
     // Per-note state.
     private var statuses: [NoteStatus]
     /// The player's latest try at each note. A seek, a loop wrap or a settings change keeps it (the

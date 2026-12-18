@@ -2,7 +2,8 @@ import SwiftUI
 import PianoCore
 
 /// The Practice panel, opened by the Practice settings button of the top bar: Loop bars, Rewind on
-/// mistakes, Rewind to, Sustain, Note letters and Finger numbers, one 48 pt row each. The loop's
+/// mistakes, Rewind to, Sustain, Microphone (with a caption line saying what it does), Note letters
+/// and Finger numbers, one 48 pt row each. The loop's
 /// steppers, the rewind methods and the finger choices open inside the panel, one at a time. The
 /// panel stays open while it is used.
 struct PracticePanel: View {
@@ -43,6 +44,10 @@ struct PracticePanel: View {
             switchRow("Sustain", identifier: "toggle-sustain", isOn: model.sustainAutoNotes) {
                 model.setSustainAutoNotes($0)
             }
+            switchRow("Microphone", identifier: "toggle-microphone", isOn: model.microphoneOn) {
+                model.setMicrophoneOn($0)
+            }
+            microphoneCaption
             switchRow("Note letters", identifier: "toggle-letters", isOn: model.showNoteLetters) {
                 model.setShowNoteLetters($0)
             }
@@ -104,6 +109,36 @@ struct PracticePanel: View {
         .accessibilityLabel(title)
         .accessibilityValue(isOn ? "1" : "0")
         .accessibilityIdentifier(identifier)
+    }
+
+    // MARK: Microphone
+
+    /// One line under the Microphone row: what the microphone does now. In the heading's muted
+    /// colour and size, lined up with the row names.
+    private var microphoneCaption: some View {
+        let look = Theme.look
+        let text = Self.caption(model.microphoneStatus)
+        return Text(text)
+            .font(look.body(TopBarStyle.headingSize))
+            .foregroundStyle(look.mutedText)
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityLabel(text)
+            .accessibilityIdentifier("microphone-status")
+    }
+
+    private static func caption(_ status: MicrophoneStatus) -> String {
+        switch status {
+        case .off: return "Off"
+        case .piano: return "Piano connected, not needed"
+        case .asking: return "Waiting for permission"
+        case .listening: return "Listening"
+        case .denied: return "Not allowed. Turn it on in Settings, Piano"
+        case .unavailable: return "No microphone found"
+        case .noMicrophone: return "Not available here"
+        }
     }
 
     // MARK: Loop

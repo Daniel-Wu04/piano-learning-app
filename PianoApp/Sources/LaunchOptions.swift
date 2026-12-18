@@ -57,6 +57,15 @@ struct LaunchOptions: Sendable, Equatable {
     /// `-open speed|mode|hands|practice`: the practice screen starts with that dropdown of the top
     /// bar open (for screenshots of an open dropdown). Any other value opens nothing.
     var open: String?
+    /// `-mic on|off`: the Microphone switch for this launch (not saved). Under `-uitest` the app makes
+    /// a microphone only with `-mic on` (its permission question would block the tap tests).
+    var mic: Bool?
+    /// `-mic test`: the test microphone. No audio and no permission; the switch is the saved one, and
+    /// while the microphone is wanted every on-screen key counts as heard by it.
+    var micTest = false
+    /// `-miclog`: one log line per key the microphone hears (subsystem `app.pianolearning.ipad`,
+    /// category `mic`), and every `mic:` line also to standard error.
+    var miclog = false
 
     init(
         song: String? = nil,
@@ -77,7 +86,10 @@ struct LaunchOptions: Sendable, Equatable {
         view: NotesDisplay? = nil,
         uitest: Bool = false,
         resetPrefs: Bool = false,
-        open: String? = nil
+        open: String? = nil,
+        mic: Bool? = nil,
+        micTest: Bool = false,
+        miclog: Bool = false
     ) {
         self.song = song
         self.seek = seek
@@ -98,6 +110,9 @@ struct LaunchOptions: Sendable, Equatable {
         self.uitest = uitest
         self.resetPrefs = resetPrefs
         self.open = open
+        self.mic = mic
+        self.micTest = micTest
+        self.miclog = miclog
     }
 
     init(arguments: [String]) {
@@ -191,6 +206,17 @@ struct LaunchOptions: Sendable, Equatable {
                     options.open = text.lowercased()
                     index += 1
                 }
+            case "-mic":
+                if let text = value() {
+                    if text.lowercased() == "test" {
+                        options.micTest = true
+                    } else {
+                        options.mic = Self.onOff(text)
+                    }
+                    index += 1
+                }
+            case "-miclog":
+                options.miclog = true
             default:
                 break
             }

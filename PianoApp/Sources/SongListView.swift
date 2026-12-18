@@ -8,6 +8,8 @@ struct SongListView: View {
     let options: LaunchOptions
     @State private var path: [String]
     @Environment(PianoConnection.self) private var piano
+    /// The app's microphone; nil when this launch has none.
+    @Environment(MicInput.self) private var microphone: MicInput?
 
     private static let columns = Array(repeating: GridItem(.flexible(), spacing: 24), count: 3)
 
@@ -38,7 +40,7 @@ struct SongListView: View {
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: String.self) { id in
                 if let song = entries.first(where: { $0.id == id })?.song {
-                    PracticeView(song: song, songID: id, options: options, piano: piano)
+                    PracticeView(song: song, songID: id, options: options, piano: piano, microphone: microphone)
                 }
             }
         }
@@ -149,22 +151,29 @@ private struct SongCard: View {
 
 /// Whether the piano is connected: a glowing dot and the piano's name, or a muted dot and "No
 /// piano" or "MIDI unavailable". Shown on the song list and, as the dot alone, in the practice top bar.
+/// While the microphone listens (and no piano is connected) a microphone takes the dot's place.
 struct PianoStatusPill: View {
     let piano: PianoConnection
     /// Only the dot (the practice top bar): the text is still read out by VoiceOver.
     var compact = false
+    /// The app's microphone; nil when this launch has none.
+    @Environment(MicInput.self) private var microphone: MicInput?
+
+    /// Height of the microphone symbol in the compact pill: it stays inside the 28 x 44 pt frame.
+    private static let compactMicSize = 16.0
 
     var body: some View {
         let look = Theme.look
+        let micListening = microphone?.state == .listening && !piano.isConnected
         Group {
             if compact {
                 // 28 pt wide: the practice top bar is laid out to the point for a dot this wide, and
                 // a wider one pushes the whole screen past the iPad's 1180 pt.
-                dot(look, size: 12)
+                indicator(look, size: 12, micSize: Self.compactMicSize, micListening: micListening)
                     .frame(width: 28, height: 44)
             } else {
                 HStack(spacing: 8) {
-                    dot(look, size: 10)
+                    indicator(look, size: 10, micSize: 10, micListening: micListening)
                     Text(look.label(piano.statusText))
                         .font(look.body(13))
                         .foregroundStyle(look.mutedText)
@@ -177,8 +186,24 @@ struct PianoStatusPill: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(piano.statusText)
+        .accessibilityLabel(micListening ? "Microphone listening" : piano.statusText)
         .accessibilityIdentifier("piano-status")
+    }
+
+    /// The dot, or the microphone symbol in a fixed `micSize` frame (never larger than the frame
+    /// around it), so the pill keeps its size.
+    @ViewBuilder
+    private func indicator(_ look: Look, size: Double, micSize: Double, micListening: Bool) -> some View {
+        if micListening {
+            Image(systemName: "mic.fill")
+                .resizable()
+                .scaledToFit()
+                .foregroundStyle(look.connected)
+                .frame(width: micSize, height: micSize)
+                .shadow(color: look.connected, radius: 5)
+        } else {
+            dot(look, size: size)
+        }
     }
 
     private func dot(_ look: Look, size: Double) -> some View {

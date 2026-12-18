@@ -6,6 +6,9 @@ struct PianoAppApp: App {
     @State private var entries = SongLibrary.loadBundled()
     /// The piano over USB, made once at launch and shared with every screen.
     @State private var piano = PianoConnection(verbose: LaunchOptions.current.midilog, log: PianoAppApp.logMIDI)
+    /// The microphone, made at most once at launch and shared with every screen; nil when this
+    /// launch has none (`makeMicrophone`).
+    @State private var microphone = PianoAppApp.makeMicrophone(LaunchOptions.current)
 
     init() {
         // The bundled fonts, before any screen draws text.
@@ -22,8 +25,17 @@ struct PianoAppApp: App {
         WindowGroup {
             SongListView(entries: entries, options: LaunchOptions.current)
                 .environment(piano)
+                .environment(microphone)
                 .preferredColorScheme(.dark)
         }
+    }
+
+    /// `-mic test` makes none (the test microphone needs no audio), and neither does `-uitest`
+    /// without `-mic on` (the permission question would block the tap tests). Otherwise one.
+    private static func makeMicrophone(_ options: LaunchOptions) -> MicInput? {
+        if options.micTest { return nil }
+        if options.uitest && options.mic != true { return nil }
+        return MicInput(verbose: options.miclog)
     }
 
     private static let midiLog = Logger(subsystem: "app.pianolearning.ipad", category: "midi")

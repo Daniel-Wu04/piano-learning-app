@@ -118,7 +118,7 @@ struct SongChoices: Sendable, Equatable {
 /// The choices the app remembers, kept in `UserDefaults`.
 ///
 /// The way to play, note letters, finger numbers, the Keys / Sheet choice, Rewind on mistakes, the
-/// way it rewinds and Sustain are one setting each for the whole app.
+/// way it rewinds, Sustain and Microphone are one setting each for the whole app.
 /// Hands, speed and loop are kept per song, under keys made from the song's file name
 /// (without `.json`): `song.<file name>.hands`, `.speed` and `.loop`. Each choice is saved
 /// on its own, so changing one never writes the others. A `song.<file name>.mode` saved by an
@@ -132,6 +132,8 @@ struct PracticePreferences {
     static let rewindOnMistakesKey = "rewindOnMistakes"
     static let rewindMethodKey = "rewindMethod"
     static let sustainAutoNotesKey = "sustainAutoNotes"
+    /// Not `mic`: `-mic` is a launch option (see `playModeKey`).
+    static let microphoneKey = "microphone"
     /// Not `mode`: `-mode` is a launch option, and launch options also show up in `UserDefaults`'
     /// argument domain under their own name.
     static let playModeKey = "playMode"
@@ -210,6 +212,15 @@ struct PracticePreferences {
 
     func setSustainsAutoNotes(_ value: Bool) {
         defaults.set(value, forKey: Self.sustainAutoNotesKey)
+    }
+
+    /// Listening through the microphone while no piano is connected. On until switched off.
+    func usesMicrophone() -> Bool {
+        defaults.object(forKey: Self.microphoneKey) as? Bool ?? true
+    }
+
+    func setUsesMicrophone(_ value: Bool) {
+        defaults.set(value, forKey: Self.microphoneKey)
     }
 
     // MARK: Per song

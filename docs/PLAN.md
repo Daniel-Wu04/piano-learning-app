@@ -424,3 +424,59 @@ of its own); tap tests cannot test hearing, only the wiring.
   "Late" and how much, is not a wrong key, still counts towards the rewind; a rewind caused by
   timing says "Too fast" or "Too slow". He saw it in Play in time.
 - He also asked to "learn where i mess up" on the screen. Not built yet; file list put to him.
+
+### Step 17: timing feedback and where the slips are (Daniel's picks are the go, 2026-12-17 evening)
+
+He picked all three: a tag where a note was late, early or missed; marks on the song strip; the
+worst bars on the end card with "Loop it". With the earlier pick ("Early/Late label, still
+rewinds") that is:
+
+- Engine: `Event.offTime(noteIndex:offset:)`, `earlyCount`, `lateCount`. Play in time: the right
+  key up to 0.6 s off (or while its note still sounds) is early or late, not wrong. Wait for me:
+  the waited step's key pressed too early is early, not wrong. The 0.15 s hit window is unchanged
+  until his own numbers are seen.
+- App: amber key flash and a `late 0.18s` / `early 0.18s` / `missed` label at the hit line; a
+  rewind caused by timing says "Too fast" or "Too slow"; a slip log for the run, drawn as red and
+  amber ticks on the song strip; the three worst bars on the end card, each with "Loop it".
+- Lead's choices he can overrule: off-time keys count towards the rewind like wrong keys; slips
+  stay through loops and rewinds and clear on Restart; the label shows real seconds.
+
+### Step 16: the microphone, first build on the iPad (2026-12-17, 18:32)
+
+- Merged: the listener with `expectedKeys(steps:)` (engine, 260 tests) and the app wiring
+  (`Sources/Mic/MicInput.swift`, the model's third input, the "Microphone" switch after "Sustain",
+  `-mic on|off|test`, `-miclog`, tap tests 38 to 40). Checked: tools 96, sheet page 48, tap tests
+  42 of 42 in one run (rewind, fix and microphone classes one at a time), self-play 58 of 58.
+- The real audio path ran on the simulator (builder's log: `mic: listening rate=44100 ...`,
+  `first block frames=4410`, heard keys). Not yet proven on the iPad.
+- Loudness adapting is switched off in `MicWorker.begin` (`settings.autoLevel = false`): with it on,
+  quiet talking gave 189 to 252 stray keys a minute against 9 off. A gated version is being
+  measured; the line goes when it meets the target.
+- Open: the input tap delivers blocks of 0.1 s on the simulator (1024 frames were asked for), so a
+  heard key can arrive up to 0.1 s late on top of the listener's 36 ms. Fine in Wait for me; in
+  Play in time it eats most of the 0.15 s window. Next step if the iPad shows the same block size:
+  a low-latency capture and judging a heard key at the time it sounded.
+- 18:55: the gated loudness adapting is merged (engine 262 tests) and switched back on in the app
+  (`MicWorker.begin` as the builder wrote it). The listener turns itself up only while at least 8
+  notes were heard in the last 10 s, and always down for a loud piano. Builder's numbers on the
+  rendered songs: quiet talking while expecting 9 stray keys a minute (as with adapting off; 189
+  before the gate); next 2 steps at -12 dB 96.9 % right against 93.2 % off. Not yet on the iPad:
+  it goes with the next install.
+
+### Step 17 on the iPad (2026-12-17, 19:06)
+
+- Merged from the builder's tree before its report, three-way with the microphone changes
+  (`PracticeModel.swift` and `UITests/Support.swift` had overlapping places: both sides kept).
+  Lead's addition in the merge: an off-time key heard by the microphone does not count towards the
+  rewind, like a wrong key heard by it.
+- Checked: engine 280, tools 96, sheet page 48, tap tests 46 (45 in the run;
+  `ControlsTests.test05` read "Finished" where it expected "Score" in the four-way run and passed
+  alone), self-play 58 of 58. The install also carries the gated loudness adapting.
+- Still owed: the builder's report and its last change to `UITests/TimingTests.swift`.
+- 19:38 (reinstalled): the builder's report arrived. One change was newer than the merged copy: the end card's
+  rows are laid out in a `Grid` (the first layout stretched the card edge to edge). Copied in,
+  `TimingTests.test44`, `ControlsTests`, `PaceTests`, `KeyboardTests` pass alone (14 tests), and
+  reinstalled. Builder's open points, not decided: "Loop it" on the bar after the last bar line
+  loops the bar before it; a row in a song with fewer than two bar lines has a button that does
+  nothing; a missed note just before a loop's start can be judged late after a wrap; two engine
+  test names still say "wrong" where they now assert early.

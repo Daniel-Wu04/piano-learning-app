@@ -19,9 +19,10 @@ struct PracticeView: View {
     /// Space left and right of the progress strip.
     private static let stripMargin = 18.0
 
-    /// The piano is both where the app's notes go and a second source of key presses.
+    /// The piano is both where the app's notes go and a second source of key presses; the
+    /// microphone (nil when this launch has none) is a third, while no piano is connected.
     /// `songID` is the song's file name without `.json`; the choices are remembered under it.
-    init(song: Song, songID: String, options: LaunchOptions, piano: PianoConnection) {
+    init(song: Song, songID: String, options: LaunchOptions, piano: PianoConnection, microphone: MicInput?) {
         self.piano = piano
         self.showsTestState = options.uitest
         _model = State(initialValue: PracticeModel(
@@ -30,7 +31,9 @@ struct PracticeView: View {
             sheet: SongLibrary.sheetFiles(forSongID: songID),
             options: options,
             output: piano,
-            pianoInput: piano
+            pianoInput: piano,
+            microphone: microphone,
+            pianoIsConnected: { piano.isConnected }
         ))
         _openDropdown = State(initialValue: options.open.flatMap { BarDropdown(rawValue: $0) })
     }
@@ -86,10 +89,19 @@ struct PracticeView: View {
         .statusBarHidden(true)
         .onAppear { model.start() }
         .onDisappear { model.stop() }
-        // Leaving the app pauses the song. Not `.inactive`: Control Centre and system alerts make the
-        // scene inactive for a moment, and that must not pause.
+        // Leaving the app pauses the song and stops the microphone; coming back lets it listen again.
+        // Not `.inactive`: Control Centre and system alerts make the scene inactive for a moment, and
+        // that must change nothing.
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { model.pauseForBackground() }
+            switch phase {
+            case .background:
+                model.pauseForBackground()
+                model.setInForeground(false)
+            case .active:
+                model.setInForeground(true)
+            default:
+                break
+            }
         }
     }
 

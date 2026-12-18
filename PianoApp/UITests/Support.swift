@@ -65,6 +65,12 @@ struct TestState: CustomStringConvertible {
     /// Where the last rewind landed, in song seconds (the song itself stands one run-up earlier);
     /// nil before any rewind.
     var landing: Double? { Double(self["landing"]) }
+    /// What the microphone does: "none", "off", "piano", "asking", "listening", "denied" or "unavailable".
+    var mic: String { self["mic"] }
+    /// The keys the microphone was last told to expect, lowest first; empty for "-".
+    var micExpected: [Int] { self["micExpected"].split(separator: ",").compactMap { Int($0) } }
+    /// Key-downs that came from the microphone (under `-mic test`, on-screen keys while it listens).
+    var micKeys: Int { Int(self["micKeys"]) ?? -1 }
     /// Right keys pressed before their note's hit window so far (early), and after it (late).
     var early: Int { Int(self["early"]) ?? -1 }
     var late: Int { Int(self["late"]) ?? -1 }
