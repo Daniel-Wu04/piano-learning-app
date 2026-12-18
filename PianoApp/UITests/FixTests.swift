@@ -138,23 +138,11 @@ final class FixTests: PianoUITestCase {
         XCTAssertEqual(again.wrong, 3)
         let landing = again.landing ?? .nan
         XCTAssertFalse(landing.isNaN, "no landing in the state. State: \(again)")
-        XCTAssertNotNil(again.countdown, "no countdown after the rewind. State: \(again)")
+        XCTAssertNil(again.countdown, "a rewind must not start a countdown. State: \(again)")
 
-        // One second of real time is half a song second: the song stands half a second before the
-        // landing for the whole countdown, and the countdown never shows more than 3.
-        var reads = 0
-        let deadline = Date().addingTimeInterval(8)
-        while Date() < deadline {
-            let now = state()
-            guard let seconds = now.countdown else { break }
-            reads += 1
-            XCTAssertLessThanOrEqual(seconds, 3, "the countdown shows at most 3. State: \(now)")
-            XCTAssertEqual(now.songTime, landing - 0.5, accuracy: 0.02, "the song must stand half a second before the landing. State: \(now)")
-            XCTAssertEqual(now.wrong, 3, "nothing counts during the countdown. State: \(now)")
-            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
-        }
-        XCTAssertGreaterThan(reads, 5, "the countdown was not seen running")
-        waitForState("the countdown is over", timeout: 6) { $0.countdown == nil }
+        // One second of real time is half a song second: the song starts half a second before the
+        // landing (never a whole song second) and runs on at once.
+        XCTAssertGreaterThanOrEqual(again.songTime, landing - 0.5 - 0.02, "the song must start half a second before the landing. State: \(again)")
         waitForState("the song runs on past the landing", timeout: 8) { $0.songTime > landing + 0.3 }
     }
 

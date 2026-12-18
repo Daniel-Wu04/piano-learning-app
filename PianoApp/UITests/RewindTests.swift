@@ -1,7 +1,7 @@
 import XCTest
 
 /// Tests 15, 16, 17, 26, 27 and 28: Rewind on mistakes (three wrong keys within three seconds send the
-/// song back to a place the chosen method works out, then a three second countdown, except in My pace).
+/// song back to a place the chosen method works out, one run-up before it, and the song runs on at once).
 /// Tests 15 and 16 use the "5 seconds" method: five seconds back, to the start of that bar.
 @MainActor
 final class RewindTests: PianoUITestCase {
@@ -35,38 +35,23 @@ final class RewindTests: PianoUITestCase {
         // The spacing of the three taps, for the log: the rule counts them within 3.0 s.
         NSLog("rewind test: three wrong keys tapped at %@ s", tapTimes.map { String(format: "%.2f", $0) }.joined(separator: ", "))
 
-        // The song goes back to 4.0 s (the landing) but stands one run-up (1 s at full speed) before it,
-        // at 3.0 s, for the whole countdown. Nothing is asked of the player yet.
+        // The song goes back to 4.0 s (the landing), one run-up (1 s at full speed) before it, at 3.0 s,
+        // and runs on from there at once: no countdown.
         let rewound = waitForState("the song rewinds", timeout: 5) { $0.rewinds == 1 }
         XCTAssertEqual(rewound["landing"], "4.000", "the song lands at the start of bar 3")
-        XCTAssertEqual(rewound["songTime"], "3.00", "the song stands one second before the landing")
+        XCTAssertGreaterThanOrEqual(rewound.songTime, 3.0 - 0.035, "the song starts one second before the landing. State: \(rewound)")
+        XCTAssertLessThanOrEqual(rewound.songTime, 4.0, "the song must not pass the landing by itself. State: \(rewound)")
         XCTAssertEqual(rewound.wrong, 3, "the three wrong keys that caused the rewind count")
         XCTAssertEqual(rewound.hit, hitsBefore)
-        XCTAssertEqual(rewound.pending, [], "nothing is asked during the run-up")
-        XCTAssertNotNil(rewound.countdown, "no countdown after the rewind. State: \(rewound)")
-        XCTAssertTrue((1...3).contains(rewound.countdown ?? 0), "the countdown shows 1 to 3. State: \(rewound)")
+        XCTAssertNil(rewound.countdown, "a rewind must not start a countdown. State: \(rewound)")
         let number = app.descendants(matching: .any).matching(identifier: "countdown").firstMatch
-        XCTAssertTrue(number.exists, "the countdown is not on the screen")
-        XCTAssertTrue((1...3).contains(Int(number.label) ?? 0), "the countdown's label is its number: \(number.label)")
+        XCTAssertFalse(number.exists, "a countdown is on the screen")
 
-        // During the countdown a pressed key lights up but is not judged. Key 62 is what the song asks
-        // for at the landing: it must not hit early either.
-        tapKey(62)
-        let during = waitForState("the tap arrives", timeout: 5) { $0.keyDowns >= rewound.keyDowns + 1 }
-        XCTAssertNotNil(during.countdown, "the countdown was over before the tap landed. State: \(during)")
-        XCTAssertEqual(during.hit, hitsBefore, "a key during the countdown must not hit")
-        XCTAssertEqual(during.wrong, 3, "a key during the countdown must not count wrong")
-        XCTAssertEqual(during["songTime"], "3.00")
-
-        // The countdown runs out; the song runs the last second to the landing and waits there for the
-        // first keys again.
-        let over = waitForState("the countdown is over", timeout: 6) { $0.countdown == nil }
-        XCTAssertEqual(over.rewinds, 1)
-        XCTAssertEqual(over.wrong, 3)
-        XCTAssertEqual(over.hit, hitsBefore)
-        XCTAssertGreaterThanOrEqual(over.songTime, 3.0)
-        XCTAssertLessThanOrEqual(over.songTime, 4.0)
+        // The song runs the second to the landing and waits there for the first keys again.
         let waiting = waitForState("the song waits for the keys of 4.0 s", timeout: 5) { $0.waiting && $0.pending == [62, 74] }
+        XCTAssertNil(waiting.countdown)
+        XCTAssertEqual(waiting.rewinds, 1)
+        XCTAssertEqual(waiting.wrong, 3)
         XCTAssertEqual(waiting["songTime"], "4.00")
         for midi in waiting.pending { tapKey(midi) }
         // The notes of this step were hit before the rewind, so replaying them need not raise `hit`:
@@ -76,8 +61,9 @@ final class RewindTests: PianoUITestCase {
         XCTAssertEqual(played.wrong, 3)
         XCTAssertEqual(played.rewinds, 1)
 
-        // Play in time: the song does not wait, so only the countdown can hold it still. Keys 49, 51
-        // and 54 are in no note of the demo song, so each is wrong whenever it is pressed.
+        // Play in time: the song does not wait, and no countdown holds it: it runs on from one second
+        // before the landing. Keys 49, 51 and 54 are in no note of the demo song, so each is wrong
+        // whenever it is pressed.
         launch(["-mode", "intime", "-seek", "3", "-rewind", "on", "-rewindmethod", "5s"])
         XCTAssertEqual(state().mode, "intime")
         waitForState("the song plays", timeout: 8) { $0.playing && $0.songTime > 3.0 }
@@ -86,20 +72,13 @@ final class RewindTests: PianoUITestCase {
         XCTAssertEqual(again.wrong, 3)
         let landing = again.landing ?? .nan
         XCTAssertFalse(landing.isNaN, "no landing in the state. State: \(again)")
-        XCTAssertNotNil(again.countdown, "no countdown after the rewind. State: \(again)")
-        var reads = 0
-        let deadline = Date().addingTimeInterval(6)
-        while Date() < deadline {
-            let now = state()
-            if now.countdown == nil { break }
-            reads += 1
-            XCTAssertEqual(now.songTime, landing - 1.0, accuracy: 0.035, "the song must stand one second before the landing during the countdown. State: \(now)")
-            XCTAssertEqual(now.wrong, 3, "nothing counts during the countdown. State: \(now)")
-            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
-        }
-        XCTAssertGreaterThan(reads, 5, "the countdown was not seen running")
-        waitForState("the countdown is over", timeout: 6) { $0.countdown == nil }
+        XCTAssertNil(again.countdown, "a rewind must not start a countdown. State: \(again)")
+        XCTAssertGreaterThanOrEqual(again.songTime, landing - 1.0 - 0.035, "the song starts one second before the landing. State: \(again)")
+        // 1.3 song seconds from the rewind to 0.3 s past the landing: with the old three second
+        // countdown this took over four seconds.
+        let seen = Date()
         waitForState("the song runs on past the landing", timeout: 5) { $0.songTime > landing + 0.3 }
+        XCTAssertLessThan(Date().timeIntervalSince(seen), 3.0, "the song stood still after the rewind")
     }
 
     // MARK: Test 16
@@ -168,11 +147,13 @@ final class RewindTests: PianoUITestCase {
             // Key 73 is the next step, 0.2 s later: it would count as an early hit, so it is not used.
             for midi in wrongKeys(avoiding: waiting.pending) { tapKey(midi) }
             let rewound = waitForState("the song rewinds (\(method))", timeout: 5) { $0.rewinds == 1 }
-            // The landing is where the method says; the song itself stands one run-up (1 s) before it.
+            // The landing is where the method says; the song starts one run-up (1 s) before it and
+            // runs up to it, with no countdown.
             XCTAssertEqual(rewound.landing ?? .nan, expected, accuracy: 0.035, "\(method) landed in the wrong place. State: \(rewound)")
-            XCTAssertEqual(rewound.songTime, (rewound.landing ?? .nan) - 1.0, accuracy: 0.035, "\(method) must stand one second before its landing. State: \(rewound)")
+            XCTAssertGreaterThanOrEqual(rewound.songTime, (rewound.landing ?? .nan) - 1.0 - 0.035, "\(method) must start one second before its landing. State: \(rewound)")
+            XCTAssertLessThanOrEqual(rewound.songTime, (rewound.landing ?? .nan) + 0.035, "\(method) must not pass its landing by itself. State: \(rewound)")
             XCTAssertEqual(rewound.wrong, 3, "\(method)")
-            XCTAssertNotNil(rewound.countdown, "no countdown after the \(method) rewind. State: \(rewound)")
+            XCTAssertNil(rewound.countdown, "a countdown after the \(method) rewind. State: \(rewound)")
             app.terminate()
         }
     }
@@ -225,7 +206,7 @@ final class RewindTests: PianoUITestCase {
     // MARK: Test 28
 
     func test28_rewindInMyPace() {
-        // In My pace nothing moves until the player presses a key, so a rewind has no countdown.
+        // My pace: a rewind has no countdown here either, and nothing moves until the player presses a key.
         launch(["-mode", "pace", "-rewind", "on"])
         XCTAssertEqual(state().mode, "pace")
         let expecting = waitForState("the song expects keys", timeout: 15) { !$0.pending.isEmpty }

@@ -367,3 +367,60 @@ app pauses the song; a change of the way to play cancels a countdown.
 - Loop stepper edits are dropped when the panel closes without "Loop this section".
 - Seen, not fixed: a piano key held while the piano is unplugged stays drawn as held; a song opened
   with `-seek` on a note the app plays can send that note from `init`.
+
+### Step 15: checked and on the iPad (2026-12-17)
+
+- Engine 245 tests, tools 96, sheet page 48: all pass. Tap tests: 39; 37 pass with four simulators
+  at once, `RewindTests.test15` and `FixTests.test36` fail there (taps over 3 s apart on the loaded
+  Mac) and pass alone. Self-play: 58 of 58.
+- Three tap tests were brought in line with step 15's rules: `ControlsTests.test11` (a jump 0.02 s
+  after a chord now lands on the chord, so it jumps 0.1 s after), `SheetTests.test09b` (keys are
+  judged only while the song runs, so it presses play first).
+- Installed on the iPad at about 17:10.
+
+### Microphone: what was measured, and the decisions (Daniel, 2026-12-17)
+
+Measured on the three songs rendered with a piano sound (an upper bound for a real room): told the
+next 2 steps, the listener hears 96.9 % of notes with 1.0 false keys per 100 notes, 36 ms after the
+note starts; blind 92.3 % and 2.7. A fixed loudness bar fails when the sound is 6 dB louder or
+quieter. Talking or a TV is heard as keys (15 a minute when told what to expect, 163 blind).
+
+| Question | Decision |
+|---|---|
+| Build it? | Build it in, try it on the iPad the same evening. |
+| Wrong keys heard by the microphone | Flash red and count as wrong, never count towards Rewind on mistakes. |
+| When it listens | Whenever no piano is connected and a song is open. A "Microphone" switch in the Practice panel, on by default, remembered for the whole app. |
+
+Known limits told to him: Play in time is judged about 40 ms plus the iPad's input delay late;
+talking is heard as keys; the hand the app plays is silent without a cable (the app has no sound
+of its own); tap tests cannot test hearing, only the wiring.
+
+### Step 16: the microphone ("go", 2026-12-17)
+
+- Engine and listener: `PianoCore/Sources/PianoCore/PianoListener.swift` (the study's listener plus
+  loudness adapting), `PracticeSession.expectedKeys(steps:)`, tests.
+- App: `PianoApp/Sources/Mic/MicInput.swift` (audio session `.record` + `.measurement`, input tap,
+  listener on its own queue), the model's third input, the switch, `-mic on|off|test`, `-miclog`,
+  tap tests 38 to 40 with a test microphone (on-screen keys counted as heard).
+
+### Rewind without a countdown (Daniel, 2026-12-17 evening)
+
+- Decision: "rewind on mistake actually doesnt have a count down just do it a prior to the bar
+  start ... i dont like waiting when im trying to repeat one bar. i like how it starts a little
+  before the bar." A rewind now runs on at once from one run-up (1 real second) before its landing.
+- Built by the lead: `PracticeModel.rewind` no longer starts a countdown; `RewindTests` 15, 26, 28
+  and `FixTests` 36 assert no countdown. The countdown code and `CountdownOverlay` are kept,
+  unused, until he has tried it.
+- Checked: engine 245, tools 96, sheet page 48, self-play 58 of 58, tap tests 39 of 39 (four rewind
+  tests only when run alone; `SustainTests` and `PreferencesTests` run separately because the
+  four-way run shared simulator wave-C with the microphone builder). On the iPad at 17:39.
+
+### Right key at the wrong time (Daniel, 2026-12-17 evening)
+
+- Found in the code: in Play in time a key counts only within 0.15 s of its note; a right key
+  outside that is a red wrong key, counts towards the rewind, and the note is missed as well. In
+  Wait for me a right key more than 0.3 s ahead is wrong.
+- Decision: "Early/Late label, still rewinds": an off-time right key flashes amber with "Early" or
+  "Late" and how much, is not a wrong key, still counts towards the rewind; a rewind caused by
+  timing says "Too fast" or "Too slow". He saw it in Play in time.
+- He also asked to "learn where i mess up" on the screen. Not built yet; file list put to him.

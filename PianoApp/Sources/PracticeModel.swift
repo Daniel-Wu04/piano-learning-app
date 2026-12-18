@@ -783,8 +783,9 @@ final class PracticeModel {
 
     /// Three wrong keys in three seconds, the first at song time `firstWrong`: the song goes back to
     /// where the chosen method says (not before the loop's start, never forward), one run-up earlier
-    /// so the notes fall in to that landing, and a countdown starts, except in My pace, where nothing
-    /// moves until the player presses a key.
+    /// so the notes fall in to that landing. The song runs on at once: no countdown (Daniel,
+    /// 2026-12-17: waiting breaks the flow when repeating one bar). The countdown code below is kept,
+    /// unused, until he has tried this.
     private func rewind(firstWrong: Double) {
         silenceOutput()
         let target = MistakeRewind.landing(
@@ -798,9 +799,6 @@ final class PracticeModel {
         )
         jump(to: target, runUp: runUpSongSeconds)
         lastLanding = target
-        if session.settings.mode != .pace {
-            countdownEnds = clock + MistakeRewind.countdownSeconds
-        }
         rewindCount += 1
         Self.record("rewound: to=\(String(format: "%.2f", target)) count=\(rewindCount)")
     }

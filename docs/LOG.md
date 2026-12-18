@@ -158,3 +158,25 @@ Append-only. Each entry: tried / result / do instead.
   "tapped at" log line.
 - Do instead: no heavy job next to a run whose result gates an install; a failure with that tell
   is re-run alone before anything is changed.
+
+## 2026-12-17 Four simulators at once slow the taps too
+
+- Tried: splitting the tap tests over four simulator clones run at the same time (full check in
+  about 8 minutes instead of 14).
+- Result: twice in two runs a rewind test failed with the same tell as on 2026-12-16 (`wrong=3
+  rewinds=0`, or `wrong=2` with the song already finished): taps came 3.7 to 3.9 s apart, load
+  average over 400 from the simulators themselves. test15 both times, test36 once. Each passes
+  when run alone.
+- Do instead: the four-way run stays, but the check script runs every test that failed in it
+  again, one at a time on one simulator, and prints both results. A test counts as failed only
+  when it also fails alone. If it keeps costing a re-run, move RewindTests and FixTests to a
+  serial pass after the other three groups.
+
+## 2026-12-17 Two test runs on one simulator
+
+- Tried: the four-way check while the microphone builder ran its own tap tests.
+- Result: both used simulator wave-C. The check's third group stopped after 6 of 10 tests
+  ("Failed to send signal 19 to process"), and four rewind tests failed on slow taps (third time
+  for that tell today).
+- Do instead: a simulator belongs to one runner; the check gets its own clone when a builder is
+  active. Rewind and fix tests run one class at a time after the parallel groups, not inside them.
