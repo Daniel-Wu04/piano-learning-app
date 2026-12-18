@@ -1,5 +1,21 @@
+import Foundation
 import Testing
 import PianoCore
+
+/// Where the repo keeps the real songs, found from this file. The folder is not in git, so the
+/// tests that need it are skipped when it is missing.
+private func songURL(_ name: String) -> URL {
+    URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // PianoCoreTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // PianoCore
+        .deletingLastPathComponent() // repo root
+        .appendingPathComponent("songs/\(name).json")
+}
+
+private let realSongNames = ["a-thousand-years", "daylight", "river-flows-in-you"]
+private let riverExists = FileManager.default.fileExists(atPath: songURL("river-flows-in-you").path)
+private let allRealSongsExist = realSongNames.allSatisfy { FileManager.default.fileExists(atPath: songURL($0).path) }
 
 @Suite("MistakeRewind")
 struct MistakeRewindTests {
@@ -14,11 +30,11 @@ struct MistakeRewindTests {
         return times.map { record.recordWrong(at: $0, songTime: 0) != nil }
     }
 
-    @Test func constantsAreThreeInThreeSecondsFiveBackFourCountdown() {
+    @Test func constantsAreThreeInThreeSecondsFiveBackThreeCountdown() {
         #expect(MistakeRewind.wrongKeysNeeded == 3)
         #expect(MistakeRewind.window == 3.0)
         #expect(MistakeRewind.rewindSeconds == 5.0)
-        #expect(MistakeRewind.countdownSeconds == 4.0)
+        #expect(MistakeRewind.countdownSeconds == 3.0)
     }
 
     @Test func theMethodsHaveTheSavedNames() {
@@ -253,6 +269,64 @@ struct MistakeRewindTests {
     @Test func twoNotesBackIgnoresTheOrderOfTheNotesAndNonFiniteStarts() {
         let shuffled = steady.reversed() + [Note(midi: 60, hand: .right, start: .nan, dur: 0.5)]
         #expect(near(land(.twoNotesBack, firstWrong: 3.5, player: Array(shuffled)), 2.5))
+    }
+
+    @Test func twoNotesBackCountsFromTheLaterOfTwoStepsLessThanTheLeadApart() {
+        // The steps at 2.0 and 2.1 are 0.1 s apart; the song waits at 2.1. Two steps before it is 1.5
+        // (counting from 2.0 would land three back, on 1.0).
+        let notes = [note(60, 1.0), note(62, 1.5), note(64, 2.0), note(65, 2.1), note(67, 2.6)]
+        #expect(near(land(.twoNotesBack, firstWrong: 2.1, player: notes), 1.5))
+        // A wrong key 0.05 s after the 2.1 step still belongs to it.
+        #expect(near(land(.twoNotesBack, firstWrong: 2.15, player: notes), 1.5))
+    }
+
+    @Test func lastLongNoteSeesALongNoteOnTheStepJustBeforeAQuickOne() {
+        // The long note at 2.0 is 0.1 s before the step the song waits on, 2.1: it lies before the
+        // trouble, so it is the landing (not the bar start at 1.75).
+        let notes = [note(60, 1.0), note(62, 1.5), note(64, 2.0, 2.0), note(65, 2.1), note(67, 2.6), note(69, 3.1)]
+        #expect(near(land(.lastLongNote, firstWrong: 2.1, bars: [0.0, 1.75, 3.5], player: notes), 2.0))
+    }
+
+    @Test(.enabled(if: riverExists, "songs/river-flows-in-you.json is not present"))
+    func riverTwoNotesBackFromAQuickStepLandsTwoStepsBack() throws {
+        // REPORT #10: 81 at 56.317, 83 at 56.667 and 81 at 56.767; stuck at 56.767 lands on 56.317, not 55.85.
+        let river = try Song.load(from: Data(contentsOf: songURL("river-flows-in-you")))
+        let landing = MistakeRewind.landing(.twoNotesBack, firstWrong: 56.767, songTime: 56.767, bars: river.bars,
+                                            songNotes: river.notes, playerNotes: river.notes, notBefore: nil)
+        #expect(near(landing, 56.317))
+    }
+
+    /// The starts of the steps, grouped the way `PracticeSession` and `MistakeRewind` group them.
+    private func stepStarts(_ notes: [Note]) -> [Double] {
+        var starts: [Double] = []
+        for note in notes.sorted(by: { $0.start < $1.start }) {
+            if let last = starts.last, note.start - last <= 0.03 + 1e-9 { continue }
+            starts.append(note.start)
+        }
+        return starts
+    }
+
+    @Test(.enabled(if: allRealSongsExist, "songs/ is not present"))
+    func twoNotesBackOnTheRealSongsAlwaysLandsTwoStepsBeforeTheStepTheSongWaitsOn() throws {
+        // Every step of every song and hand choice as the step the song waits on (REPORT #10's sweep).
+        for name in realSongNames {
+            let song = try Song.load(from: Data(contentsOf: songURL(name)))
+            for hands in [HandSelection.both, .left, .right] {
+                let player = song.notes.filter {
+                    hands == .both || (hands == .left ? $0.hand == .left : $0.hand == .right)
+                }
+                let steps = stepStarts(player)
+                var problems: [String] = []
+                for (index, waitingAt) in steps.enumerated() {
+                    let landing = MistakeRewind.landing(.twoNotesBack, firstWrong: waitingAt, songTime: waitingAt,
+                                                        bars: song.bars, songNotes: song.notes,
+                                                        playerNotes: player, notBefore: nil)
+                    let expected = steps[max(index - 2, 0)]
+                    if landing != expected { problems.append("\(landing) != \(expected) at \(waitingAt)") }
+                }
+                #expect(problems.isEmpty, "\(name) \(hands): \(problems.count) landings, e.g. \(problems.prefix(3))")
+            }
+        }
     }
 
     // MARK: Landing: bar start

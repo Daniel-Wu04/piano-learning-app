@@ -16,6 +16,8 @@ final class PracticeModel {
     static let maxFrameStep = 0.1
     /// The speed control moves in steps of this many percent.
     static let speedStepPercent = 5
+    /// Real seconds the notes fall before a landing (after a rewind, and where a loop starts).
+    static let runUpSeconds = 1.0
     /// Notes starting this close to the song time can belong to the step that is waiting
     /// (`PracticeSession` groups notes starting within 0.03 s into one step).
     private static let stepWindow = 0.031
@@ -130,6 +132,9 @@ final class PracticeModel {
     private(set) var countdownEnds: Double?
     /// Rewinds so far, for the UI tests.
     private(set) var rewindCount = 0
+    /// Where the last rewind landed, in song seconds (the song itself stands one run-up earlier); nil
+    /// before any rewind. For the UI tests.
+    private(set) var lastLanding: Double?
     /// True from opening the song until the player starts it (the Start button, play or restart).
     /// The song stands still meanwhile and keys are not judged.
     private(set) var awaitingStart: Bool
@@ -199,7 +204,7 @@ final class PracticeModel {
         let remembered = songID.map { preferences.choices(forSong: $0) } ?? SongChoices()
         let bars = Self.validLoop(options.loop ?? remembered.loop, in: song)
         let settings = Settings(
-            mode: options.mode ?? remembered.mode,
+            mode: options.mode ?? preferences.playMode(),
             hands: options.hands ?? remembered.hands,
             speed: options.speed ?? remembered.speed,
             loop: bars.map { song.bars[$0.from - 1]...song.bars[$0.to] }
@@ -208,9 +213,9 @@ final class PracticeModel {
         self.settings = settings
         self.session = PracticeSession(song: song, settings: settings)
         rebuildAutohit()
-        // A loop starts the song at its first bar; `-seek` then wins.
+        // A loop starts the song with a run-up to its first bar; `-seek` then wins, with no run-up.
         if let loop = settings.loop {
-            applyReset(session.seek(to: loop.lowerBound))
+            applyReset(session.seek(to: loop.lowerBound, runUp: runUpSongSeconds))
         }
         if let seek = options.seek {
             applyReset(session.seek(to: seek))
@@ -281,7 +286,20 @@ final class PracticeModel {
         if !isPlaying {
             silenceOutput()
             autoLit = [:]
+            mistakes.reset()
         }
+    }
+
+    /// The app left the foreground: a song that is playing is paused, so it does not run on unheard,
+    /// and nothing the app was sounding stays on. Does nothing for a song that is not playing, was
+    /// not started or is finished.
+    func pauseForBackground() {
+        guard isPlaying, !awaitingStart, !session.isFinished else { return }
+        isPlaying = false
+        silenceOutput()
+        autoLit = [:]
+        // Also forgets the wrong keys so far.
+        cancelCountdown()
     }
 
     func restart() {
@@ -307,12 +325,13 @@ final class PracticeModel {
 
     /// The jump itself, with the countdown left alone (the rewind's own jump must not cancel the
     /// countdown it is about to start). A paused song sounds nothing after the jump, and no key
-    /// stays lit.
-    private func jump(to time: Double) {
+    /// stays lit. `runUp` (song seconds) puts the song that far before `time`; the notes fall in
+    /// from there and nothing before `time` is played or asked.
+    private func jump(to time: Double, runUp: Double = 0) {
         autoLit = [:]
         finishedSummary = nil
         finishedMode = nil
-        applyReset(session.seek(to: time))
+        applyReset(session.seek(to: time, runUp: runUp))
         if !isPlaying {
             silenceOutput()
             autoLit = [:]
@@ -368,6 +387,21 @@ final class PracticeModel {
     /// The last bar number a loop can name.
     var lastBar: Int { max(song.bars.count - 1, 0) }
 
+    /// The number (from 1) of the bar the song time is in: the last bar line at or before the song
+    /// time, counted from 1, kept between bar 1 and the last bar. Reads the song time, so only a
+    /// button's action or a model method may read it, never a view's `body`.
+    var currentBar: Int {
+        let time = session.songTime
+        let index = song.bars.lastIndex { $0 <= time } ?? -1
+        return min(max(index + 1, 1), max(lastBar, 1))
+    }
+
+    /// How far before a landing the song starts, in song seconds: `runUpSeconds` of real time at the
+    /// current speed. None in My pace, where nothing moves by itself.
+    private var runUpSongSeconds: Double {
+        settings.mode == .pace ? 0 : Self.runUpSeconds * settings.speed
+    }
+
     /// The hands whose notes are drawn dim: the one the player is not practising.
     var dimmedHands: Set<Hand> {
         guard session.settings.mode != .listen else { return [] }
@@ -378,10 +412,13 @@ final class PracticeModel {
         }
     }
 
+    /// Sets the way to play and remembers it for the whole app (every song opens in it).
     func setMode(_ mode: PlayMode) {
         guard mode != session.settings.mode else { return }
+        // A countdown must not survive a change of the way to play.
+        cancelCountdown()
         change { $0.mode = mode }
-        if let songID { preferences.setMode(mode, forSong: songID) }
+        preferences.setPlayMode(mode)
     }
 
     func setHands(_ hands: HandSelection) {
@@ -405,7 +442,8 @@ final class PracticeModel {
         setSpeed(Double(min(max(target, lowest), highest)) / 100)
     }
 
-    /// Loops bars `from` to `to` (both included) and jumps to the start of bar `from`.
+    /// Loops bars `from` to `to` (both included) and jumps to the start of bar `from`, one run-up
+    /// before it so the notes fall in.
     func setLoop(from: Int, to: Int) {
         guard canLoop else { return }
         let low = min(max(from, 1), lastBar)
@@ -415,7 +453,8 @@ final class PracticeModel {
         loopBars = LoopBars(from: low, to: high)
         change { $0.loop = range }
         if let songID { preferences.setLoop(loopBars, forSong: songID) }
-        seek(to: range.lowerBound)
+        cancelCountdown()
+        jump(to: range.lowerBound, runUp: runUpSongSeconds)
     }
 
     func clearLoop() {
@@ -486,6 +525,7 @@ final class PracticeModel {
     }
 
     /// Hands new settings to the session. A new mode or hands switches everything the app was sounding off.
+    /// A song that stands still sounds nothing after the change, and no key stays lit.
     private func change(_ edit: (inout Settings) -> Void) {
         let old = session.settings
         var new = old
@@ -493,6 +533,10 @@ final class PracticeModel {
         guard new != old else { return }
         if new.mode != old.mode || new.hands != old.hands { autoLit = [:] }
         applyReset(session.apply(new))
+        if !isPlaying {
+            silenceOutput()
+            autoLit = [:]
+        }
         settings = session.settings
         rebuildAutohit()
     }
@@ -501,9 +545,9 @@ final class PracticeModel {
 
     func keyDown(_ midi: Int) {
         presses[midi] = KeyPress()
-        // During the countdown, and before the song was started, the key lights up but is not
-        // judged: no hit, no wrong, no mistake.
-        guard countdownEnds == nil, !awaitingStart else { return }
+        // During the countdown, before the song was started, while it is paused and while a finger
+        // drags through it, the key lights up but is not judged: no hit, no wrong, no mistake.
+        guard countdownEnds == nil, !awaitingStart, isPlaying, !isScrubbing else { return }
         apply(session.keyDown(midi), from: .keys)
     }
 
@@ -738,8 +782,9 @@ final class PracticeModel {
     }
 
     /// Three wrong keys in three seconds, the first at song time `firstWrong`: the song goes back to
-    /// where the chosen method says (not before the loop's start, never forward), and a countdown
-    /// starts, except in My pace, where nothing moves until the player presses a key.
+    /// where the chosen method says (not before the loop's start, never forward), one run-up earlier
+    /// so the notes fall in to that landing, and a countdown starts, except in My pace, where nothing
+    /// moves until the player presses a key.
     private func rewind(firstWrong: Double) {
         silenceOutput()
         let target = MistakeRewind.landing(
@@ -751,12 +796,13 @@ final class PracticeModel {
             playerNotes: song.notes.filter { isPlayerNote($0) },
             notBefore: settings.loop?.lowerBound
         )
-        jump(to: target)
+        jump(to: target, runUp: runUpSongSeconds)
+        lastLanding = target
         if session.settings.mode != .pace {
             countdownEnds = clock + MistakeRewind.countdownSeconds
         }
         rewindCount += 1
-        Self.record("rewound: to=\(String(format: "%.2f", session.songTime)) count=\(rewindCount)")
+        Self.record("rewound: to=\(String(format: "%.2f", target)) count=\(rewindCount)")
     }
 
     /// Ends a countdown that is running and forgets the wrong keys so far.
@@ -765,7 +811,7 @@ final class PracticeModel {
         mistakes.reset()
     }
 
-    /// Whole seconds left of the countdown (4, 3, 2, 1), or nil when none runs.
+    /// Whole seconds left of the countdown (3, 2, 1), or nil when none runs.
     var countdownSecondsLeft: Int? {
         guard let countdownEnds else { return nil }
         let left = countdownEnds - clock
@@ -909,6 +955,7 @@ extension PracticeModel {
             ("countdown", countdownSecondsLeft.map(String.init) ?? "-"),
             ("rewinds", "\(rewindCount)"),
             ("started", awaitingStart ? "false" : "true"),
+            ("landing", lastLanding.map { String(format: "%.3f", $0) } ?? "-"),
         ]
         return fields.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
     }

@@ -110,7 +110,6 @@ extension LoopBars {
 
 /// What the player chose for one song, as remembered between launches.
 struct SongChoices: Sendable, Equatable {
-    var mode: PlayMode = .wait
     var hands: HandSelection = .both
     var speed: Double = 1
     var loop: LoopBars?
@@ -118,11 +117,12 @@ struct SongChoices: Sendable, Equatable {
 
 /// The choices the app remembers, kept in `UserDefaults`.
 ///
-/// Note letters, finger numbers, the Keys / Sheet choice, Rewind on mistakes, the way it rewinds and
-/// Sustain are one setting each for the whole app.
-/// Mode, hands, speed and loop are kept per song, under keys made from the song's file name
-/// (without `.json`): `song.<file name>.mode`, `.hands`, `.speed` and `.loop`. Each choice is saved
-/// on its own, so changing one never writes the others.
+/// The way to play, note letters, finger numbers, the Keys / Sheet choice, Rewind on mistakes, the
+/// way it rewinds and Sustain are one setting each for the whole app.
+/// Hands, speed and loop are kept per song, under keys made from the song's file name
+/// (without `.json`): `song.<file name>.hands`, `.speed` and `.loop`. Each choice is saved
+/// on its own, so changing one never writes the others. A `song.<file name>.mode` saved by an
+/// earlier version is no longer read.
 struct PracticePreferences {
     static let noteLettersKey = "showNoteLetters"
     /// The old on/off finger setting; read once so a saved "off" is kept.
@@ -132,6 +132,9 @@ struct PracticePreferences {
     static let rewindOnMistakesKey = "rewindOnMistakes"
     static let rewindMethodKey = "rewindMethod"
     static let sustainAutoNotesKey = "sustainAutoNotes"
+    /// Not `mode`: `-mode` is a launch option, and launch options also show up in `UserDefaults`'
+    /// argument domain under their own name.
+    static let playModeKey = "playMode"
 
     private let defaults: UserDefaults
 
@@ -140,6 +143,15 @@ struct PracticePreferences {
     }
 
     // MARK: Whole app
+
+    /// The way to play, for every song. Wait for me until changed; a saved name that is not a mode is ignored.
+    func playMode() -> PlayMode {
+        defaults.string(forKey: Self.playModeKey).flatMap { PlayMode(name: $0) } ?? .wait
+    }
+
+    func setPlayMode(_ mode: PlayMode) {
+        defaults.set(mode.name, forKey: Self.playModeKey)
+    }
 
     /// Letters on falling notes. On until switched off.
     func showsNoteLetters() -> Bool {
@@ -209,9 +221,6 @@ struct PracticePreferences {
     /// What was remembered for this song; anything missing or unreadable is the default.
     func choices(forSong id: String) -> SongChoices {
         var choices = SongChoices()
-        if let text = defaults.string(forKey: Self.key("mode", song: id)), let mode = PlayMode(name: text) {
-            choices.mode = mode
-        }
         if let text = defaults.string(forKey: Self.key("hands", song: id)), let hands = HandSelection(name: text) {
             choices.hands = hands
         }
@@ -222,10 +231,6 @@ struct PracticePreferences {
             choices.loop = LoopBars(text: text)
         }
         return choices
-    }
-
-    func setMode(_ mode: PlayMode, forSong id: String) {
-        defaults.set(mode.name, forKey: Self.key("mode", song: id))
     }
 
     func setHands(_ hands: HandSelection, forSong id: String) {

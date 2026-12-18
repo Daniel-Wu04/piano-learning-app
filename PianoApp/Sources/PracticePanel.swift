@@ -17,7 +17,8 @@ struct PracticePanel: View {
     }
 
     @State private var expanded: Section?
-    /// The loop steppers' bars; set from the loop that is on, or bars 1 to 4, when they open.
+    /// The loop steppers' bars; set from the loop that is on, or from the bar the song is in and the
+    /// three after it, when they open.
     @State private var fromBar = 1
     @State private var toBar = 1
 
@@ -114,8 +115,15 @@ struct PracticePanel: View {
             if isOpen {
                 expanded = nil
             } else {
-                // The steppers start from the loop that is on, or from the first four bars.
-                let loop = model.loopBars ?? LoopBars(from: 1, to: min(4, max(model.lastBar, 1)))
+                // The steppers start from the loop that is on, or from four bars starting at the bar
+                // the song is in now.
+                let loop: LoopBars
+                if let on = model.loopBars {
+                    loop = on
+                } else {
+                    let from = model.currentBar
+                    loop = LoopBars(from: from, to: min(from + 3, max(model.lastBar, 1)))
+                }
                 fromBar = loop.from
                 toBar = loop.to
                 expanded = .loop

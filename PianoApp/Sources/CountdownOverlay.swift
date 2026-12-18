@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The countdown after a rewind: the whole seconds left (4, 3, 2, 1), large and centred over the
+/// The countdown after a rewind: the whole seconds left (3, 2, 1), large and centred over the
 /// notes area, and nothing while no countdown runs. It does not take touches, so the keys and the
 /// drag through the notes stay usable underneath.
 /// Its own view because it reads the model's real clock, which changes every frame: read in

@@ -58,10 +58,13 @@ struct TestState: CustomStringConvertible {
     var sustain: String { self["sustain"] }
     /// Keys the app has ended but not yet let go of (Sustain); -1 when the state has no such field.
     var held: Int { Int(self["held"]) ?? -1 }
-    /// Whole seconds left of the countdown after a rewind (4, 3, 2 or 1); nil when none runs.
+    /// Whole seconds left of the countdown after a rewind (3, 2 or 1); nil when none runs.
     var countdown: Int? { Int(self["countdown"]) }
     /// Rewinds so far.
     var rewinds: Int { Int(self["rewinds"]) ?? -1 }
+    /// Where the last rewind landed, in song seconds (the song itself stands one run-up earlier);
+    /// nil before any rewind.
+    var landing: Double? { Double(self["landing"]) }
 
     var description: String { raw }
 }

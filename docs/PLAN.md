@@ -306,3 +306,64 @@ Song cards drawn from each song's notes are in the mockup he approved.
   tools 96, sheet page all PASS, tap tests 33 of 33, self-play 58 of 58; installed on the iPad
   over Wi-Fi (the app could not be opened remotely because the iPad was locked). Not checked: the
   sound on the real piano; a loop wrap or the song's end while keys are held (coded, no test).
+
+## Day 3 (2026-12-17): fixes after the first evening on the real piano
+
+Daniel's report: the loop should start at the bar the app is on; "the save is glitchy"; the rewind
+does not go back the way the "Rewind to" choice says; countdown shorter; with no cable the
+microphone should hear the piano; after a rewind the first note keeps counting as wrong. He asked
+for several agents and a bug review.
+
+### What was found (two read-only bug hunts, every item shown by a probe)
+
+- **Saving works.** Every choice is written and read back. What looked like a save fault:
+  the way to play was kept per song (the next song opened in Wait for me); a rewind stuck on a
+  bar's first note moved 0.02 s (bar lines sit 1 to 20 ms before their first note in all three
+  songs), so the countdown showed and nothing went back; keys were judged while paused, so three
+  wrong keys rewound a paused song.
+- **First note wrong after a rewind:** the landing was the moment the note is due; Play in time
+  gives 0.15 s. Reproduced on River bar 5: the right key 0.25 s after the countdown is "wrong".
+- Engine: "2 notes back" went 3 back where steps are under 0.15 s apart (River, 10 places); with
+  one hand, the app's hand lost a note starting up to 30 ms before the landing or played it during
+  the countdown; a note that could never be hit after a drag released inside a spread chord or a
+  hands switch while waiting; a drag past a loop's end counted a loop per frame; the note after a
+  loop's end was judged; the score counted replayed notes twice.
+
+### Decisions (Daniel, 2026-12-17)
+
+| Subject | Decision |
+|---|---|
+| After a rewind | "Notes fall in": countdown with the song still, then the notes fall for 1 second before the first one reaches the line; keys pressed in that second are never wrong. |
+| Countdown | 3 seconds (was 4). |
+| Loop editor | Opens with "From" on the bar the song is on. Lead's addition: "To" is three bars later; a loop that is on still shows its own bars. |
+| Way to play | One choice for the whole app. Hands, speed and loop stay per song. |
+| Score | Each note counts once, by the latest try at it, out of the notes played through. |
+| Microphone | Measure first: a listener prototype scored on the three songs rendered with a piano sound; no app change until he has seen the numbers. |
+
+Lead's choices he can overrule: the run-up is 1 real second at any speed (the notes start closer
+at slow speeds); "Loop this section" and a song opened with a saved loop get the same run-up;
+Restart with a loop on goes to the loop; in Wait for me the next step's keys count when pressed
+early during a run-up; the keys are not judged while the song is paused or dragged; leaving the
+app pauses the song; a change of the way to play cancels a countdown.
+
+### Step 15: the fixes ("go", 2026-12-17)
+
+- Engine (`PracticeSession.swift`, `MistakeRewind.swift`, tests): `seek(to:runUp:)`; keys before
+  the landing forgiven; a landing inside a chord moves to the chord's first note; the step cursor
+  never skips a note still to play; loop rules (seek past the end, restart, nothing judged after
+  the end); the score by latest try; countdown 3 s; the "2 notes back" trouble step.
+- App (`PracticeModel`, `PracticePanel`, `PracticePreferences`, `PracticeView`, tap tests 32 to 37
+  in `UITests/FixTests.swift`): the run-up after a rewind and for a loop, `currentBar`, keys judged
+  only while the song runs, silence on a settings change while paused, the whole-app way to play
+  (key `playMode`), pause on leaving the app.
+
+### Left out of step 15
+
+- My pace with a loop in which the chosen hand has no notes spins about 6 loops a second, and a
+  loop restart cuts the app's last notes after 75 ms. The plain fix lets the end of a loop play by
+  itself, against "nothing moves by itself"; needs Daniel's call.
+- A Thousand Years: the song file has an extra bar line at -2.01 s, so app bar N is sheet measure
+  N - 1. A data and importer fix; a saved loop for that song would shift by one.
+- Loop stepper edits are dropped when the panel closes without "Loop this section".
+- Seen, not fixed: a piano key held while the piano is unplugged stays drawn as held; a song opened
+  with `-seek` on a note the app plays can send that note from `init`.

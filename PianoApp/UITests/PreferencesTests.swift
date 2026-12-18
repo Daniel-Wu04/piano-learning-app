@@ -1,6 +1,7 @@
 import XCTest
 
-/// Test 12: choices made by tapping are remembered, per song or for the whole app.
+/// Test 12: choices made by tapping are remembered, per song (hands, speed, loop) or for the whole
+/// app (the way to play, letters, Sheet).
 @MainActor
 final class PreferencesTests: PianoUITestCase {
     func test12_savedChoices() {
@@ -27,12 +28,12 @@ final class PreferencesTests: PianoUITestCase {
         XCTAssertEqual(restored.letters, "off")
         XCTAssertEqual(restored.view, "sheet")
 
-        // Another song: its own (default) mode, hands, speed and loop; the app-wide letters and Sheet.
+        // Another song: its own (default) hands, speed and loop; the app-wide way to play, letters and Sheet.
         app.buttons["back"].tap()
         assertSongListShowing()
         openSong("river-flows-in-you")
         let river = state()
-        XCTAssertEqual(river.mode, "wait")
+        XCTAssertEqual(river.mode, "intime", "the way to play follows the player to every song")
         XCTAssertEqual(river.hands, "both")
         XCTAssertEqual(river.speed, 1.0, accuracy: 0.001)
         XCTAssertEqual(river.loop, "-")

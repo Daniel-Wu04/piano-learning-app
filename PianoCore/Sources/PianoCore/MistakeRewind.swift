@@ -15,7 +15,7 @@ public enum RewindMethod: String, Sendable, CaseIterable {
 /// The rule behind "Rewind on mistakes". Pure arithmetic: no clocks, no UI types.
 ///
 /// Three wrong keys within three seconds of real time (first to third) send the song back, to a
-/// place the chosen `RewindMethod` works out, followed by a four second countdown. This type keeps
+/// place the chosen `RewindMethod` works out, followed by a three second countdown. This type keeps
 /// the record of recent wrong keys and works out where the song lands; the app supplies the real
 /// time and does the jump.
 public struct MistakeRewind: Sendable, Equatable {
@@ -26,7 +26,7 @@ public struct MistakeRewind: Sendable, Equatable {
     /// How far back `RewindMethod.fiveSeconds` goes, in song seconds (before moving on to the start of that bar).
     public static let rewindSeconds = 5.0
     /// Real seconds of countdown after a rewind.
-    public static let countdownSeconds = 4.0
+    public static let countdownSeconds = 3.0
 
     /// Notes starting within this many seconds of a step's first note belong to the step (the same
     /// grouping `PracticeSession` uses for what Wait for me waits for).
@@ -34,7 +34,7 @@ public struct MistakeRewind: Sendable, Equatable {
     /// Absorbs floating-point noise in the grouping comparison.
     private static let epsilon = 1e-9
     /// The player pressed a key a little after its step started and was still stuck on that step:
-    /// a step this far (or less) before the first wrong key is the trouble step.
+    /// the latest step this far (or less) before the first wrong key is the trouble step.
     private static let troubleLead = 0.15
     /// A note is long when it is at least this many times the typical note length.
     private static let longFactor = 2.0
@@ -156,10 +156,15 @@ public struct MistakeRewind: Sendable, Equatable {
         return steps
     }
 
-    /// The index of the first step starting at or after `troubleLead` before the first wrong key,
-    /// or `steps.count` when there is none.
+    /// The index of the trouble step: the latest step starting within `troubleLead` before the first
+    /// wrong key (or at it); when there is none, the first step starting after it; when there is
+    /// none either, `steps.count`. The latest, not the earliest: where two steps start less than
+    /// `troubleLead` apart, the player is stuck on the later one.
     private static func troubleIndex(in steps: [Step], firstWrong: Double) -> Int {
-        steps.firstIndex { $0.start >= firstWrong - troubleLead } ?? steps.count
+        if let stuck = steps.lastIndex(where: { $0.start >= firstWrong - troubleLead && $0.start <= firstWrong }) {
+            return stuck
+        }
+        return steps.firstIndex { $0.start > firstWrong } ?? steps.count
     }
 
     /// The start of the latest step before the trouble that holds a long note and is at most

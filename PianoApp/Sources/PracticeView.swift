@@ -10,6 +10,7 @@ struct PracticeView: View {
     /// The open dropdown of the top bar, if any (`-open` sets it at launch).
     @State private var openDropdown: BarDropdown?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     private let piano: PianoConnection
     /// `-uitest`: show the `test-state` element.
     private let showsTestState: Bool
@@ -85,6 +86,11 @@ struct PracticeView: View {
         .statusBarHidden(true)
         .onAppear { model.start() }
         .onDisappear { model.stop() }
+        // Leaving the app pauses the song. Not `.inactive`: Control Centre and system alerts make the
+        // scene inactive for a moment, and that must not pause.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.pauseForBackground() }
+        }
     }
 
     /// The falling notes or the sheet music. The sheet view is made the first time it is chosen

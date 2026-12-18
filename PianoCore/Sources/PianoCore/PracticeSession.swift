@@ -79,7 +79,7 @@ public struct Summary: Sendable, Equatable {
     public let hitCount: Int
     public let missCount: Int
     public let playerNoteCount: Int
-    /// hits / player notes, 0...100.
+    /// hits / (hits + misses), 0...100: each note counts once, by the player's latest try at it.
     public let scorePercent: Double
 
     public init(wrongCount: Int, hitCount: Int, missCount: Int, playerNoteCount: Int, scorePercent: Double) {
@@ -139,18 +139,24 @@ public struct PracticeSession: Sendable {
     /// Song seconds. Starts at `-leadIn`.
     public private(set) var songTime: Double
     public private(set) var isFinished = false
+    /// Every wrong key since the start or the last `restart()`.
     public private(set) var wrongCount = 0
+    /// Notes the player is responsible for now (current mode and hands) whose latest try was a hit.
     public private(set) var hitCount = 0
+    /// Notes the player is responsible for now whose latest try was a miss (`.inTime`).
     public private(set) var missCount = 0
     public private(set) var loopsCompleted = 0
 
     /// Notes the player is responsible for (none in `.listen`).
     public var playerNoteCount: Int { playerIndices.count }
 
-    /// hits / player notes, 0...100.
+    /// hits / (hits + misses), 0...100, and 0 while both are 0. Each note counts once, by the
+    /// player's latest try at it, out of the notes played through: a note played again after a
+    /// seek or a loop wrap replaces its earlier result instead of adding another one.
     public var scorePercent: Double {
-        guard playerNoteCount > 0 else { return 0 }
-        return min(100, max(0, Double(hitCount) / Double(playerNoteCount) * 100))
+        let tried = hitCount + missCount
+        guard tried > 0 else { return 0 }
+        return min(100, max(0, Double(hitCount) / Double(tried) * 100))
     }
 
     /// `.wait` and `.pace` only: song time is stopped at a step the player has not finished.
@@ -176,6 +182,12 @@ public struct PracticeSession: Sendable {
 
     // Per-note state.
     private var statuses: [NoteStatus]
+    /// The player's latest try at each note. A seek, a loop wrap or a settings change keeps it (the
+    /// next try replaces it); `restart()` clears it. `hitCount` and `missCount` are counted from it.
+    private var latest: [LatestTry]
+    /// Song time from which keys are judged as usual: where the last repositioning landed. Before
+    /// it (a count-in, a run-up, a loop's lead-in) keys are forgiving, see `keysAreForgiven`.
+    private var judgedFrom: Double
     // Derived from `settings.mode` / `settings.hands`.
     private var isPlayer: [Bool] = []
     private var playerIndices: [Int] = []
@@ -203,13 +215,24 @@ public struct PracticeSession: Sendable {
         let noteIndices: [Int]
     }
 
+    private enum LatestTry: Sendable {
+        case none, hit, missed
+    }
+
     public init(song: Song, settings: Settings = Settings()) {
         self.song = song
         self.settings = settings
         self.songTime = -settings.leadIn
         self.statuses = Array(repeating: .upcoming, count: song.notes.count)
+        self.latest = Array(repeating: .none, count: song.notes.count)
+        self.judgedFrom = -settings.leadIn
         rebuildDerived()
-        reposition(time: -settings.leadIn, activeFrom: -settings.leadIn, markEarlierAsPast: true)
+        reposition(
+            time: -settings.leadIn,
+            activeFrom: -settings.leadIn,
+            judgedFrom: songJudgedFrom,
+            markEarlierAsPast: true
+        )
     }
 
     // MARK: Driving the session
@@ -229,6 +252,10 @@ public struct PracticeSession: Sendable {
         return events
     }
 
+    /// A key pressed. Before the place the song last landed on (the count-in, the run-up of a seek,
+    /// a loop's lead-in) a key that hits nothing is forgiven rather than wrong, and in `.wait` a key
+    /// of the next step hits however far ahead that step is. With a loop, notes starting at or
+    /// after its end are never judged.
     public mutating func keyDown(_ midi: Int) -> [Event] {
         guard !isFinished else { return [] }
         switch settings.mode {
@@ -243,39 +270,83 @@ public struct PracticeSession: Sendable {
         []
     }
 
-    /// Jumps to `songTime` (not before `-leadIn`). Notes starting before it count as past.
+    /// Jumps to the landing `songTime` (not before `-leadIn`; a value that is not finite is
+    /// `-leadIn`), with the song `runUp` song seconds before it so the notes fall in (not before
+    /// `-leadIn` either; a `runUp` that is negative or not finite is 0).
+    ///
+    /// - A landing inside a chord (a note of either hand starts up to `stepGrouping` before it)
+    ///   moves back to that earliest note, so the whole chord is still to play.
+    /// - Notes starting before the landing count as past: the app does not play them and the
+    ///   player is not asked for them. Nothing sounds in the run-up, and keys there are forgiving.
+    /// - With a usable loop, a landing at or after the loop's end goes to the loop's restart point
+    ///   instead (landing on the loop's start, `runUp` ignored), without a `.looped` event.
+    ///
     /// Counters are kept; a finished session becomes playable again.
-    public mutating func seek(to songTime: Double) -> [Event] {
+    public mutating func seek(to songTime: Double, runUp: Double = 0) -> [Event] {
         var events = stopAllAuto()
         isFinished = false
-        let target = songTime.isFinite ? max(songTime, -settings.leadIn) : -settings.leadIn
-        reposition(time: target, activeFrom: target, markEarlierAsPast: true)
+        let landing = songTime.isFinite ? max(songTime, -settings.leadIn) : -settings.leadIn
+        if let loop = effectiveLoop, landing >= loop.range.upperBound {
+            reposition(
+                time: loop.restart,
+                activeFrom: loop.range.lowerBound,
+                judgedFrom: loop.range.lowerBound,
+                markEarlierAsPast: true
+            )
+        } else {
+            let chordLanding = chordStart(at: landing)
+            let lead = runUp.isFinite ? max(runUp, 0) : 0
+            reposition(
+                time: max(chordLanding - lead, -settings.leadIn),
+                activeFrom: chordLanding,
+                judgedFrom: chordLanding,
+                markEarlierAsPast: true
+            )
+        }
         run(budget: 0, into: &events)
         return events
     }
 
-    /// Back to the count-in, with every counter at zero.
+    /// Back to the count-in, with every counter and every note's latest result cleared. With a
+    /// usable loop, back to the loop's restart point instead (as a seek past the loop's end).
     public mutating func restart() -> [Event] {
         let events = stopAllAuto()
         isFinished = false
         wrongCount = 0
+        latest = Array(repeating: .none, count: song.notes.count)
         hitCount = 0
         missCount = 0
         loopsCompleted = 0
-        reposition(time: -settings.leadIn, activeFrom: -settings.leadIn, markEarlierAsPast: true)
+        if let loop = effectiveLoop {
+            reposition(
+                time: loop.restart,
+                activeFrom: loop.range.lowerBound,
+                judgedFrom: loop.range.lowerBound,
+                markEarlierAsPast: true
+            )
+        } else {
+            reposition(
+                time: -settings.leadIn,
+                activeFrom: -settings.leadIn,
+                judgedFrom: songJudgedFrom,
+                markEarlierAsPast: true
+            )
+        }
         return events
     }
 
     /// Changes settings mid-song. A new `mode` or `hands` re-reads the song from the
     /// current time: what was sounding is switched off, notes before now that were not
-    /// played count as past, and notes already hit stay hit. Anything else (speed, loop,
-    /// lead-in) simply takes effect.
+    /// played count as past, and notes already hit stay hit. `hitCount` and `missCount` then
+    /// count only the notes the player is responsible for under the new settings. Anything else
+    /// (speed, loop, lead-in) simply takes effect.
     public mutating func apply(_ newSettings: Settings) -> [Event] {
         let old = settings
         settings = newSettings
         guard newSettings.mode != old.mode || newSettings.hands != old.hands else { return [] }
         var events = stopAllAuto()
         rebuildDerived()
+        recountLatest()
         for index in statuses.indices where statuses[index] == .upcoming && song.notes[index].start < songTime {
             statuses[index] = .past
         }
@@ -287,12 +358,18 @@ public struct PracticeSession: Sendable {
     // MARK: Key presses
 
     private mutating func keyDownWait(_ midi: Int) -> [Event] {
-        guard stepCursor < steps.count else { return wrong(midi) }
+        // With a loop, a step at or after the loop's end is never judged, and nor is a key once no
+        // step is left: the loop comes round before either is due.
+        let loopEnd = effectiveLoop?.range.upperBound
+        guard stepCursor < steps.count else { return loopEnd == nil ? wrong(midi) : [] }
         let step = steps[stepCursor]
+        if let loopEnd, step.start >= loopEnd { return [] }
         let reached = songTime >= step.start
         // In `.pace` a quick player presses while the notes are still sliding in: any distance is fine.
+        // So it is before the landing (count-in, run-up), where the player gets ready for the first step.
         let early = !reached
-            && (settings.mode == .pace || step.start - songTime <= Tuning.earlyWindow + Tuning.epsilon)
+            && (settings.mode == .pace || keysAreForgiven
+                || step.start - songTime <= Tuning.earlyWindow + Tuning.epsilon)
 
         let hittable = step.noteIndices.filter {
             statuses[$0] == .upcoming && song.notes[$0].midi == midi
@@ -301,7 +378,7 @@ public struct PracticeSession: Sendable {
             var events: [Event] = []
             for index in hittable {
                 statuses[index] = .hit
-                hitCount += 1
+                setLatest(index, .hit)
                 events.append(.hit(noteIndex: index))
             }
             normaliseStepCursor()
@@ -319,10 +396,12 @@ public struct PracticeSession: Sendable {
     private mutating func keyDownInTime(_ midi: Int) -> [Event] {
         let low = songTime - Tuning.hitWindow - Tuning.epsilon
         let high = songTime + Tuning.hitWindow + Tuning.epsilon
+        // With a loop, a note starting at or after the loop's end is never a candidate.
+        let loopEnd = effectiveLoop?.range.upperBound ?? .infinity
         var best: Int?
         var bestDistance = Double.infinity
         var index = song.firstNoteIndex(startingAtOrAfter: low)
-        while index < song.notes.count, song.notes[index].start <= high {
+        while index < song.notes.count, song.notes[index].start <= high, song.notes[index].start < loopEnd {
             if isPlayer[index], statuses[index] == .upcoming, song.notes[index].midi == midi {
                 let distance = abs(song.notes[index].start - songTime)
                 if distance < bestDistance {
@@ -334,13 +413,26 @@ public struct PracticeSession: Sendable {
         }
         guard let hitIndex = best else { return wrong(midi) }
         statuses[hitIndex] = .hit
-        hitCount += 1
+        setLatest(hitIndex, .hit)
         return [.hit(noteIndex: hitIndex)]
     }
 
+    /// A key that hits nothing: wrong, except before the landing, where it is forgiven.
     private mutating func wrong(_ midi: Int) -> [Event] {
+        guard !keysAreForgiven else { return [] }
         wrongCount += 1
         return [.wrong(midi: midi)]
+    }
+
+    /// Before the place the song last landed on (count-in, run-up, a loop's lead-in).
+    private var keysAreForgiven: Bool {
+        songTime < judgedFrom
+    }
+
+    /// Where judging starts after `init` and a `restart()` without a loop: the start of the song's
+    /// first note or 0, whichever is earlier.
+    private var songJudgedFrom: Double {
+        min(song.notes.first?.start ?? 0, 0)
     }
 
     // MARK: Time
@@ -441,7 +533,12 @@ public struct PracticeSession: Sendable {
             events.append(contentsOf: stopAllAuto())
             events.append(.looped)
             loopsCompleted += 1
-            reposition(time: loop.restart, activeFrom: loop.range.lowerBound, markEarlierAsPast: false)
+            reposition(
+                time: loop.restart,
+                activeFrom: loop.range.lowerBound,
+                judgedFrom: loop.range.lowerBound,
+                markEarlierAsPast: false
+            )
         }
 
         releaseEndedAutoNotes(into: &events)
@@ -568,8 +665,34 @@ public struct PracticeSession: Sendable {
     private mutating func markMissed(_ index: Int, into events: inout [Event]) {
         guard statuses[index] == .upcoming else { return }
         statuses[index] = .missed
-        missCount += 1
+        setLatest(index, .missed)
         events.append(.missed(noteIndex: index))
+    }
+
+    // MARK: Score
+
+    /// Records the player's latest try at a note, keeping `hitCount` and `missCount` in step.
+    private mutating func setLatest(_ index: Int, _ result: LatestTry) {
+        let old = latest[index]
+        guard old != result else { return }
+        latest[index] = result
+        guard isPlayer[index] else { return }
+        count(old, by: -1)
+        count(result, by: 1)
+    }
+
+    private mutating func count(_ result: LatestTry, by amount: Int) {
+        switch result {
+        case .hit: hitCount += amount
+        case .missed: missCount += amount
+        case .none: break
+        }
+    }
+
+    /// Counts `hitCount` and `missCount` again over the notes the player is responsible for now.
+    private mutating func recountLatest() {
+        hitCount = playerIndices.filter { latest[$0] == .hit }.count
+        missCount = playerIndices.filter { latest[$0] == .missed }.count
     }
 
     // MARK: Derived state
@@ -609,11 +732,13 @@ public struct PracticeSession: Sendable {
         }
     }
 
-    /// Puts the session at `time` with every note starting at or after `activeFrom` unplayed.
-    /// Notes before `activeFrom` are marked past when `markEarlierAsPast` is true, else left
-    /// as they are. Does not touch the counters or switch off sounding notes.
-    private mutating func reposition(time: Double, activeFrom: Double, markEarlierAsPast: Bool) {
+    /// Puts the session at `time` with every note starting at or after `activeFrom` unplayed, and
+    /// keys judged as usual from `judgedFrom` on. Notes before `activeFrom` are marked past when
+    /// `markEarlierAsPast` is true, else left as they are. Does not touch the counters or the
+    /// notes' latest results, or switch off sounding notes.
+    private mutating func reposition(time: Double, activeFrom: Double, judgedFrom: Double, markEarlierAsPast: Bool) {
         songTime = time
+        self.judgedFrom = judgedFrom
         let firstActive = song.firstNoteIndex(startingAtOrAfter: activeFrom)
         if markEarlierAsPast {
             for index in 0..<firstActive { statuses[index] = .past }
@@ -629,8 +754,23 @@ public struct PracticeSession: Sendable {
         glideTarget = nil
         autoCursor = firstPosition(in: autoIndices, startingAtOrAfter: time)
         missCursor = firstPosition(in: playerIndices, startingAtOrAfter: time)
-        stepCursor = steps.firstIndex { $0.start >= time } ?? steps.count
+        // The step to wait for is the first one with a note still to play at or after `time`, even
+        // when the step's first note starts a hair before it (a chord spread over a few ms).
+        let notes = song.notes
+        let statuses = statuses
+        stepCursor = steps.firstIndex { step in
+            step.noteIndices.contains { statuses[$0] == .upcoming && notes[$0].start >= time }
+        } ?? steps.count
         normaliseStepCursor()
+    }
+
+    /// `seek`: a landing inside a chord moves to the chord's first note: the earliest note of either
+    /// hand starting less than `stepGrouping` (or exactly that) before `landing`, else `landing`.
+    /// One look back, no chaining.
+    private func chordStart(at landing: Double) -> Double {
+        let index = song.firstNoteIndex(startingAtOrAfter: landing - Tuning.stepGrouping - Tuning.epsilon)
+        guard index < song.notes.count, song.notes[index].start < landing else { return landing }
+        return song.notes[index].start
     }
 
     /// Skips steps with nothing left to press, so `stepCursor` is the next step to wait for.

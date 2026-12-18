@@ -222,7 +222,9 @@ final class ControlsTests: PianoUITestCase {
         // off every key the app had lit.
         launch(["-mode", "listen", "-speed", "0.25", "-seek", "1"])
         waitForState("the app sounds notes", timeout: 8) { $0.playing && $0.autoLit > 0 }
-        let target = 7.02 // just after the step at 7.0 s; the next notes start at 7.5 s
+        // 0.1 s after the step at 7.0 s (a landing within 0.03 s of a chord moves back onto the chord,
+        // which the app would then sound); the next notes start at 7.5 s.
+        let target = 7.1
         stripPoint(target / end).tap()
         let jumped = waitForState("the jump in Listen lands near \(target) s") { abs($0.songTime - target) < 0.3 }
         XCTAssertEqual(jumped.autoLit, 0, "a jump must clear the keys the app lit")

@@ -45,11 +45,13 @@ final class SheetTests: PianoUITestCase {
         // A swipe lands between steps; a tap puts the song back on one, where it waits for the keys.
         sheetView.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
 
-        // Play the step the song waits at, let it move on one step.
+        // Play the step the song waits at, let it move on one step. Keys are judged only while the
+        // song runs, so the song is started first; it keeps waiting at the step for its keys.
         let step = waitForState("the song waits at the step") { $0.waiting && !$0.pending.isEmpty }
+        app.buttons["play-pause"].tap()
+        waitForState("the song runs and waits at the same step") { $0.playing && $0.waiting && $0.pending == step.pending }
         for midi in step.pending { tapKey(midi) }
         waitForState("the step is played") { $0.hit >= step.hit + step.pending.count }
-        app.buttons["play-pause"].tap()
         waitForState("the song moves on one step", timeout: 15) { $0.songTime > step.songTime + 0.01 && $0.waiting }
         assertCursorVisible("after the song moved on one step")
 
