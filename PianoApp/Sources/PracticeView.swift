@@ -114,7 +114,9 @@ struct PracticeView: View {
                 mode: model.finishedMode ?? model.mode,
                 summary: summary,
                 playAgain: { model.restart() },
-                backToSongs: { dismiss() }
+                backToSongs: { dismiss() },
+                worstBars: model.worstBars,
+                loopBar: { model.loopWorstBar($0) }
             )
         }
     }

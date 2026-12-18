@@ -65,6 +65,17 @@ struct TestState: CustomStringConvertible {
     /// Where the last rewind landed, in song seconds (the song itself stands one run-up earlier);
     /// nil before any rewind.
     var landing: Double? { Double(self["landing"]) }
+    /// Right keys pressed before their note's hit window so far (early), and after it (late).
+    var early: Int { Int(self["early"]) ?? -1 }
+    var late: Int { Int(self["late"]) ?? -1 }
+    /// Entries in the slip log of this run (wrong keys, missed notes, early and late keys).
+    var slips: Int { Int(self["slips"]) ?? -1 }
+    /// The newest timing label as `midi:text` without spaces (`62:late0.18s`, `60:missed`); "-" before any.
+    var mark: String { self["mark"] }
+    /// The message of the last rewind while it shows: "too-fast", "too-slow" or "-".
+    var message: String { self["message"] }
+    /// The end card's worst bars as `bar:count:kind` joined by commas (`3:4:late,5:1:missed`); "-" when none.
+    var worst: String { self["worst"] }
 
     var description: String { raw }
 }

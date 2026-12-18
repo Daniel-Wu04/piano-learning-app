@@ -14,12 +14,15 @@ struct ProgressStrip: View {
         let song = model.song
         let end = max(song.endTime, 0.001)
         let loop = model.session.settings.loop
+        let slips = model.slips
         let drawing = ProgressDrawing(
             played: min(max(model.session.songTime / end, 0), 1),
             ticks: song.bars.enumerated().compactMap { index, time in
                 index % 4 == 0 ? min(max(time / end, 0), 1) : nil
             },
-            loop: loop.map { min(max($0.lowerBound / end, 0), 1)...min(max($0.upperBound / end, 0), 1) }
+            loop: loop.map { min(max($0.lowerBound / end, 0), 1)...min(max($0.upperBound / end, 0), 1) },
+            offTimeMarks: slips.filter { $0.kind == .early || $0.kind == .late }.map { min(max($0.songTime / end, 0), 1) },
+            mistakeMarks: slips.filter { $0.kind == .wrong || $0.kind == .missed }.map { min(max($0.songTime / end, 0), 1) }
         )
         GeometryReader { geometry in
             Canvas { context, size in
@@ -46,6 +49,13 @@ private struct ProgressDrawing {
     let played: Double
     let ticks: [Double]
     let loop: ClosedRange<Double>?
+    /// Where the player was early or late (amber), and where a key was wrong or a note missed (red).
+    var offTimeMarks: [Double] = []
+    var mistakeMarks: [Double] = []
+
+    /// A slip's mark: this wide, from this far inside the strip's top to as far inside its bottom.
+    private static let markWidth = 2.0
+    private static let markInset = 1.0
 
     func draw(in context: GraphicsContext, size: CGSize) {
         let look = Theme.look
@@ -84,6 +94,17 @@ private struct ProgressDrawing {
             let x = (tick * size.width).rounded()
             let mark = CGRect(x: x - 0.5, y: size.height / 2 - 4, width: 1, height: 8)
             context.fill(Path(mark), with: .color(look.progressTick))
+        }
+
+        // One mark per slip, over everything else: amber first, red last, so red wins where they meet.
+        let half = Self.markWidth / 2
+        for (marks, colour) in [(offTimeMarks, look.offTime), (mistakeMarks, look.wrongKey)] where !marks.isEmpty {
+            var path = Path()
+            for mark in marks {
+                let x = min(max((mark * size.width).rounded(), half), max(size.width - half, half))
+                path.addRect(CGRect(x: x - half, y: Self.markInset, width: Self.markWidth, height: size.height - 2 * Self.markInset))
+            }
+            context.fill(path, with: .color(colour))
         }
     }
 }

@@ -63,6 +63,71 @@ final class PracticeModel {
     /// A hit mark is kept this many real seconds: the longest a hit effect may last.
     static let hitMarkLifetime = 0.8
 
+    /// What kind of slip an entry of the slip log is. The order is the order a tie goes in.
+    enum SlipKind: String, CaseIterable {
+        /// A key that is in no note near (`Event.wrong`).
+        case wrong
+        /// Play in time: a note whose time passed without a press.
+        case missed
+        /// The right key, before its note's hit window.
+        case early
+        /// The right key, after its note's hit window.
+        case late
+
+        /// How the end card names it: "mostly wrong keys".
+        var word: String { self == .wrong ? "wrong keys" : rawValue }
+    }
+
+    /// One slip of this run of the song.
+    struct Slip: Equatable {
+        var kind: SlipKind
+        /// Song seconds: the note's start (missed, early, late), or where the song was (wrong).
+        let songTime: Double
+        /// The note, for the three note kinds.
+        let noteIndex: Int?
+        /// Real time (`clock` scale) at which it was noted. A late press on a missed note turns that
+        /// entry into a late one, noted at the press.
+        var time: Double
+    }
+
+    /// The slip log keeps this many entries; the oldest go first.
+    static let slipLimit = 600
+
+    /// A bar of the end card: its number, how many slips it holds, and their commonest kind.
+    struct WorstBar: Equatable {
+        let bar: Int
+        let count: Int
+        let kind: SlipKind
+    }
+
+    /// The label over a key at the landing line: "late 0.18s", "early 0.18s" or "missed".
+    struct TimingLabel: Equatable {
+        let midi: Int
+        let text: String
+        /// `.early` or `.late` (the look's `offTime` colour) or `.missed` (its `wrongKey` colour).
+        let kind: SlipKind
+        /// Real time (`clock` scale) at which it was made.
+        let time: Double
+    }
+
+    /// A timing label is kept this many real seconds.
+    nonisolated static let timingLabelLifetime = 1.2
+
+    /// "Too fast" or "Too slow", shown for a moment after a rewind caused by timing.
+    struct RewindMessage: Equatable {
+        /// More early keys than late ones: the player rushes.
+        let tooFast: Bool
+        /// Real time (`clock` scale) at which it goes.
+        let ends: Double
+
+        var text: String { tooFast ? "Too fast" : "Too slow" }
+    }
+
+    /// How long the rewind message shows, in real seconds.
+    static let rewindMessageDuration = 1.5
+    /// The rewind message reads the slips noted this many real seconds before the rewind.
+    static let rewindMessageLookBack = 3.0
+
     let song: Song
     /// The song's file name without `.json`, the key its choices are remembered under.
     let songID: String?
@@ -113,6 +178,20 @@ final class PracticeModel {
     /// Red flashes started (one per wrong key), for the UI tests: a flash is shorter than one tap of
     /// the UI tests takes, so they cannot always see it while it lasts.
     private(set) var wrongFlashesStarted = 0
+    /// Right keys pressed at the wrong moment (`Event.offTime`), with the `clock` value at which their
+    /// amber flash ends.
+    private(set) var offTimeFlashEnds: [Int: Double] = [:]
+    /// The slip log of this run of the song, oldest first, at most `slipLimit` entries: wrong keys,
+    /// missed notes, and right keys pressed early or late. Seeks, rewinds and loop wraps keep it;
+    /// `restart()` empties it. Written when events come, never per frame.
+    private(set) var slips: [Slip] = []
+    /// The newest timing label of each key, each kept `timingLabelLifetime` real seconds.
+    private(set) var timingLabels: [Int: TimingLabel] = [:]
+    /// The newest timing label made since the start or the last restart, kept after it has gone from
+    /// the screen, for the UI tests.
+    private(set) var newestTimingLabel: TimingLabel?
+    /// "Too fast" or "Too slow" while it shows after a rewind; nil otherwise.
+    private(set) var rewindMessage: RewindMessage?
     /// True while a finger drags through the song (falling notes or sheet music). The song does not
     /// advance meanwhile, and `isPlaying` keeps its value, so the song carries on when the finger lifts.
     private(set) var isScrubbing = false
@@ -258,6 +337,14 @@ final class PracticeModel {
         if let oldest = hitMarks.first, timestamp - oldest.time > Self.hitMarkLifetime {
             hitMarks.removeAll { timestamp - $0.time > Self.hitMarkLifetime }
         }
+        // Only written when something has run out, so a frame without that changes nothing here.
+        if offTimeFlashEnds.values.contains(where: { $0 <= timestamp }) {
+            offTimeFlashEnds = offTimeFlashEnds.filter { $0.value > timestamp }
+        }
+        if timingLabels.values.contains(where: { timestamp - $0.time > Self.timingLabelLifetime }) {
+            timingLabels = timingLabels.filter { timestamp - $0.value.time <= Self.timingLabelLifetime }
+        }
+        if let rewindMessage, rewindMessage.ends <= timestamp { self.rewindMessage = nil }
         // The countdown runs on real time, whether the song is paused or not.
         if let ends = countdownEnds, ends <= timestamp { countdownEnds = nil }
         guard isPlaying, !isScrubbing, countdownEnds == nil else { return }
@@ -310,6 +397,10 @@ final class PracticeModel {
         timelineJumps += 1
         presses = [:]
         wrongFlashEnds = [:]
+        offTimeFlashEnds = [:]
+        slips = []
+        timingLabels = [:]
+        newestTimingLabel = nil
         autoLit = [:]
         finishedSummary = nil
         finishedMode = nil
@@ -706,11 +797,22 @@ final class PracticeModel {
             case let .wrong(midi):
                 wrongFlashEnds[midi] = clock + Self.wrongFlashDuration
                 wrongFlashesStarted += 1
+                noteSlip(.wrong, songTime: session.songTime, noteIndex: nil)
+                if rewindFrom == nil, rewindIsArmed {
+                    rewindFrom = mistakes.recordWrong(at: clock, songTime: session.songTime)
+                }
+            case let .offTime(noteIndex, offset):
+                // The right key at the wrong moment: amber, no shake, not a wrong key.
+                let midi = song.notes[noteIndex].midi
+                offTimeFlashEnds[midi] = clock + Self.wrongFlashDuration
+                noteOffTime(noteIndex: noteIndex, offset: offset)
+                // It counts towards a rewind exactly as a wrong key does.
                 if rewindFrom == nil, rewindIsArmed {
                     rewindFrom = mistakes.recordWrong(at: clock, songTime: session.songTime)
                 }
             case let .missed(noteIndex):
                 if !sheetNoteStates.hit.contains(noteIndex) { sheetNoteStates.missed.insert(noteIndex) }
+                noteMissed(noteIndex)
             case .looped:
                 autoLit = [:]
                 releaseHeldKeys()
@@ -801,6 +903,87 @@ final class PracticeModel {
         lastLanding = target
         rewindCount += 1
         Self.record("rewound: to=\(String(format: "%.2f", target)) count=\(rewindCount)")
+        rewindMessage = timingMessage()
+    }
+
+    /// "Too fast" or "Too slow" when the rewind came from timing: of the slips noted in the last
+    /// `rewindMessageLookBack` real seconds, at least two are early or late and one way outnumbers
+    /// the other. Nil otherwise.
+    private func timingMessage() -> RewindMessage? {
+        let recent = slips.filter { clock - $0.time <= Self.rewindMessageLookBack }
+        let early = recent.filter { $0.kind == .early }.count
+        let late = recent.filter { $0.kind == .late }.count
+        guard early + late >= 2, early != late else { return nil }
+        return RewindMessage(tooFast: early > late, ends: clock + Self.rewindMessageDuration)
+    }
+
+    // MARK: Slips
+
+    /// Adds an entry to the slip log, dropping the oldest past `slipLimit`.
+    private func noteSlip(_ kind: SlipKind, songTime: Double, noteIndex: Int?) {
+        slips.append(Slip(kind: kind, songTime: songTime, noteIndex: noteIndex, time: clock))
+        if slips.count > Self.slipLimit { slips.removeFirst(slips.count - Self.slipLimit) }
+    }
+
+    /// A right key `offset` song seconds from note `noteIndex`'s start: an early or late slip, and its
+    /// label over the key with the distance in real seconds. A late press on a note whose newest entry
+    /// is "missed" turns that entry into the late one: one slip, not two.
+    private func noteOffTime(noteIndex: Int, offset: Double) {
+        let note = song.notes[noteIndex]
+        let kind: SlipKind = offset < 0 ? .early : .late
+        if kind == .late, let newest = slips.lastIndex(where: { $0.noteIndex == noteIndex }), slips[newest].kind == .missed {
+            slips[newest].kind = .late
+            slips[newest].time = clock
+        } else {
+            noteSlip(kind, songTime: note.start, noteIndex: noteIndex)
+        }
+        let seconds = abs(offset) / session.settings.speed
+        showTimingLabel(midi: note.midi, text: "\(kind.rawValue) \(String(format: "%.2f", seconds))s", kind: kind)
+    }
+
+    /// A note whose time passed without a press: a missed slip and, in Play in time, its label.
+    private func noteMissed(_ noteIndex: Int) {
+        let note = song.notes[noteIndex]
+        noteSlip(.missed, songTime: note.start, noteIndex: noteIndex)
+        if session.settings.mode == .inTime {
+            showTimingLabel(midi: note.midi, text: "missed", kind: .missed)
+        }
+    }
+
+    /// Puts a label over the key, in place of the one it had.
+    private func showTimingLabel(midi: Int, text: String, kind: SlipKind) {
+        let label = TimingLabel(midi: midi, text: text, kind: kind, time: clock)
+        timingLabels[midi] = label
+        newestTimingLabel = label
+    }
+
+    /// The bars with the most slips: up to three, most first, the earlier bar first on a tie, each
+    /// with its commonest kind (a tie goes in `SlipKind` order). Bar N holds the song times from
+    /// `song.bars[N - 1]` up to the next bar line; times before the first bar line are bar 1, and the
+    /// last bar runs to the song's end.
+    var worstBars: [WorstBar] {
+        var kindsByBar: [Int: [SlipKind: Int]] = [:]
+        for slip in slips {
+            let bar = max((song.bars.lastIndex { $0 <= slip.songTime } ?? -1) + 1, 1)
+            kindsByBar[bar, default: [:]][slip.kind, default: 0] += 1
+        }
+        let bars = kindsByBar.map { bar, kinds -> WorstBar in
+            let most = kinds.values.max() ?? 0
+            let kind = SlipKind.allCases.first { kinds[$0] == most } ?? .wrong
+            return WorstBar(bar: bar, count: kinds.values.reduce(0, +), kind: kind)
+        }
+        let sorted = bars.sorted { $0.count != $1.count ? $0.count > $1.count : $0.bar < $1.bar }
+        return Array(sorted.prefix(3))
+    }
+
+    /// The end card's "Loop it": loops bar `bar` alone (`setLoop`, which jumps one run-up before the
+    /// bar and takes the card away) and plays it, with the slip log emptied as on a restart.
+    func loopWorstBar(_ bar: Int) {
+        setLoop(from: bar, to: bar)
+        guard finishedSummary == nil else { return }
+        slips = []
+        awaitingStart = false
+        isPlaying = true
     }
 
     /// Ends a countdown that is running and forgets the wrong keys so far.
@@ -954,7 +1137,20 @@ extension PracticeModel {
             ("rewinds", "\(rewindCount)"),
             ("started", awaitingStart ? "false" : "true"),
             ("landing", lastLanding.map { String(format: "%.3f", $0) } ?? "-"),
+            ("early", "\(current.earlyCount)"),
+            ("late", "\(current.lateCount)"),
+            ("slips", "\(slips.count)"),
+            ("mark", newestTimingLabel.map { "\($0.midi):\($0.text.replacingOccurrences(of: " ", with: ""))" } ?? "-"),
+            ("message", rewindMessage.map { $0.tooFast ? "too-fast" : "too-slow" } ?? "-"),
+            ("worst", worstBarsText),
         ]
         return fields.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+    }
+
+    /// `worstBars` as `bar:count:kind` joined by commas (`3:4:late,5:1:missed`), or "-".
+    private var worstBarsText: String {
+        let worst = worstBars
+        guard !worst.isEmpty else { return "-" }
+        return worst.map { "\($0.bar):\($0.count):\($0.kind.rawValue)" }.joined(separator: ",")
     }
 }

@@ -80,8 +80,8 @@ struct WaitModeTests {
         #expect(!session.isWaiting)
         #expect(session.pendingKeys.isEmpty)
         // 0.5 s before the next step is too early.
-        #expect(session.keyDown(62) == [.wrong(midi: 62)])
-        #expect(session.wrongCount == 1)
+        #expect(session.keyDown(62) == [.offTime(noteIndex: 1, offset: -0.5)])
+        #expect(session.wrongCount == 0)
         _ = session.advance(by: 5)
         #expect(near(session.songTime, 2.0))
         #expect(session.pendingKeys == [62])
@@ -91,7 +91,7 @@ struct WaitModeTests {
         let song = try makeSong([note(60, 1)])
         var session = PracticeSession(song: song, settings: settings(.wait))
         _ = session.advance(by: 0.5) // 0.5 s ahead
-        #expect(session.keyDown(60) == [.wrong(midi: 60)])
+        #expect(session.keyDown(60) == [.offTime(noteIndex: 0, offset: -0.5)])
         _ = session.advance(by: 0.25) // 0.25 s ahead
         #expect(session.keyDown(60) == [.hit(noteIndex: 0)])
     }

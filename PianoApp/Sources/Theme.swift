@@ -55,6 +55,8 @@ struct Look: Sendable {
     let barNumber: Color
     let hitLine: Color
     let wrongKey: Color
+    /// The right key at the wrong moment (early or late): the key's flash, its label, the strip's ticks.
+    let offTime: Color
     let missedNote: Color
 
     // MARK: Keyboard
@@ -135,6 +137,9 @@ extension Look {
         hitLine: Color(hex: 0xFCEE0A),
         // Red means only "wrong": neither hand uses it.
         wrongKey: Color(hex: 0xFF2A3D),
+        // Amber, clear of the yellow accent and of the red: reads on the pale white keys, the dark
+        // black keys and the strip.
+        offTime: Color(hex: 0xFF9A1F),
         missedNote: Color(hex: 0x6B5A7A),
         whiteKeyTop: Color(hex: 0xAAB2CC),
         whiteKeyBottom: Color(hex: 0xE9EDF7),

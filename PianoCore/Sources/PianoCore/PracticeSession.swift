@@ -81,13 +81,21 @@ public struct Summary: Sendable, Equatable {
     public let playerNoteCount: Int
     /// hits / (hits + misses), 0...100: each note counts once, by the player's latest try at it.
     public let scorePercent: Double
+    /// Right keys pressed before (early) or after (late) their note's hit window (`Event.offTime`).
+    public let earlyCount: Int
+    public let lateCount: Int
 
-    public init(wrongCount: Int, hitCount: Int, missCount: Int, playerNoteCount: Int, scorePercent: Double) {
+    public init(
+        wrongCount: Int, hitCount: Int, missCount: Int, playerNoteCount: Int, scorePercent: Double,
+        earlyCount: Int = 0, lateCount: Int = 0
+    ) {
         self.wrongCount = wrongCount
         self.hitCount = hitCount
         self.missCount = missCount
         self.playerNoteCount = playerNoteCount
         self.scorePercent = scorePercent
+        self.earlyCount = earlyCount
+        self.lateCount = lateCount
     }
 }
 
@@ -98,6 +106,10 @@ public enum Event: Sendable, Equatable {
     /// The player pressed the right key for this note (index into `Song.notes`).
     case hit(noteIndex: Int)
     case wrong(midi: Int)
+    /// The right key for player note `noteIndex` at the wrong moment: pressed `offset` song seconds
+    /// after the note's start (negative: before it), outside its hit window. Not a hit and not a wrong
+    /// key: no counter but `earlyCount` / `lateCount` changes, nor the note's status, nor the score.
+    case offTime(noteIndex: Int, offset: Double)
     /// `.inTime` only: the note's time passed without a press.
     case missed(noteIndex: Int)
     /// The loop wrapped around to its start.
@@ -114,6 +126,9 @@ private enum Tuning {
     static let earlyWindow = 0.3
     /// `.inTime`: a press hits a note whose start is within this many song seconds.
     static let hitWindow = 0.15
+    /// `.inTime`: a right key outside the hit window is early or late (not wrong) when its note starts
+    /// at most this many song seconds away (or, late, is still sounding).
+    static let offTimeWindow = 0.6
     static let autoVelocity = 80
     /// Absorbs floating-point noise in comparisons against the windows above.
     static let epsilon = 1e-9
@@ -145,6 +160,10 @@ public struct PracticeSession: Sendable {
     public private(set) var hitCount = 0
     /// Notes the player is responsible for now whose latest try was a miss (`.inTime`).
     public private(set) var missCount = 0
+    /// Right keys pressed before their note's hit window (`Event.offTime` with a negative offset), and
+    /// after it, since the start or the last `restart()`. Kept across seeks and loops, like `wrongCount`.
+    public private(set) var earlyCount = 0
+    public private(set) var lateCount = 0
     public private(set) var loopsCompleted = 0
 
     /// Notes the player is responsible for (none in `.listen`).
@@ -316,6 +335,8 @@ public struct PracticeSession: Sendable {
         latest = Array(repeating: .none, count: song.notes.count)
         hitCount = 0
         missCount = 0
+        earlyCount = 0
+        lateCount = 0
         loopsCompleted = 0
         if let loop = effectiveLoop {
             reposition(
@@ -390,6 +411,11 @@ public struct PracticeSession: Sendable {
             statuses[$0] == .hit && song.notes[$0].midi == midi
         }
         if alreadyHit { return [] }
+        // A key of the step waited for, pressed too long before the step to count: early, not wrong.
+        if let index = hittable.first, !reached {
+            earlyCount += 1
+            return [.offTime(noteIndex: index, offset: songTime - step.start)]
+        }
         return wrong(midi)
     }
 
@@ -411,10 +437,53 @@ public struct PracticeSession: Sendable {
             }
             index += 1
         }
-        guard let hitIndex = best else { return wrong(midi) }
+        guard let hitIndex = best else { return offTimeInTime(midi) ?? wrong(midi) }
         statuses[hitIndex] = .hit
         setLatest(hitIndex, .hit)
         return [.hit(noteIndex: hitIndex)]
+    }
+
+    /// `.inTime`, a key that hit nothing: the right key for a player note just outside its hit window.
+    /// Late: a note not hit (`.missed` or `.upcoming`) that started more than `hitWindow` ago and at
+    /// most `offTimeWindow` ago, or is still sounding. Early: an `.upcoming` note starting more than
+    /// `hitWindow` and at most `offTimeWindow` from now. The nearest start wins, a tie the late one.
+    /// The note keeps its status. Nil when there is no such note, and before the landing (where the
+    /// key is forgiven, as any key that hits nothing).
+    private mutating func offTimeInTime(_ midi: Int) -> [Event]? {
+        guard !keysAreForgiven else { return nil }
+        let loopEnd = effectiveLoop?.range.upperBound ?? .infinity
+        let outsideHit = Tuning.hitWindow + Tuning.epsilon
+        let window = Tuning.offTimeWindow + Tuning.epsilon
+        var best: Int?
+        var bestDistance = Double.infinity
+        // A late note may be a long one that started long ago and still sounds.
+        var index = song.firstNoteIndex(startingAtOrAfter: songTime - max(window, song.maxNoteDuration + Tuning.epsilon))
+        // In start order, so every late candidate comes before every early one: a later candidate
+        // replaces the best only when it is strictly nearer, and a tie stays with the late one.
+        while index < song.notes.count, song.notes[index].start <= songTime + window, song.notes[index].start < loopEnd {
+            let note = song.notes[index]
+            let candidate = index
+            index += 1
+            guard isPlayer[candidate], note.midi == midi else { continue }
+            let offset = songTime - note.start
+            let status = statuses[candidate]
+            let late = offset > outsideHit && (status == .missed || status == .upcoming)
+                && (offset <= window || songTime <= note.end + Tuning.epsilon)
+            let early = -offset > outsideHit && -offset <= window && status == .upcoming
+            guard late || early else { continue }
+            if abs(offset) < bestDistance - Tuning.epsilon {
+                best = candidate
+                bestDistance = abs(offset)
+            }
+        }
+        guard let best else { return nil }
+        let offset = songTime - song.notes[best].start
+        if offset < 0 {
+            earlyCount += 1
+        } else {
+            lateCount += 1
+        }
+        return [.offTime(noteIndex: best, offset: offset)]
     }
 
     /// A key that hits nothing: wrong, except before the landing, where it is forgiven.
@@ -592,7 +661,9 @@ public struct PracticeSession: Sendable {
             hitCount: hitCount,
             missCount: missCount,
             playerNoteCount: playerNoteCount,
-            scorePercent: scorePercent
+            scorePercent: scorePercent,
+            earlyCount: earlyCount,
+            lateCount: lateCount
         )))
     }
 

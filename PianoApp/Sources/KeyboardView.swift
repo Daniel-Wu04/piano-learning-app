@@ -18,6 +18,7 @@ struct KeyboardView: View {
             clock: clock,
             presses: model.presses,
             wrongFlashEnds: wrongFlashEnds,
+            offTimeFlashEnds: model.offTimeFlashEnds,
             autoLit: model.autoLit,
             pending: model.pendingKeys,
             shake: reduceMotion ? 0 : HitEffects.shakeOffset(wrongFlashEnds: wrongFlashEnds, clock: clock)
@@ -43,6 +44,8 @@ private struct KeyboardDrawing {
     let clock: Double
     let presses: [Int: PracticeModel.KeyPress]
     let wrongFlashEnds: [Int: Double]
+    /// Right keys pressed at the wrong moment, with the time their amber flash ends.
+    let offTimeFlashEnds: [Int: Double]
     /// Keys the app is sounding, with the hand of the note.
     let autoLit: [Int: Hand]
     let pending: [PracticeModel.PendingKey]
@@ -53,6 +56,8 @@ private struct KeyboardDrawing {
     private enum Light {
         /// A wrong key, flashing red.
         case wrong
+        /// The right key at the wrong moment (early or late), flashing amber.
+        case offTime
         /// A right key under a finger.
         case held(Hand)
         /// A key the app sounds.
@@ -158,6 +163,7 @@ private struct KeyboardDrawing {
     /// hand's colour see-through while the app sounds the key.
     private func light(for midi: Int) -> Light? {
         if let end = wrongFlashEnds[midi], end > clock { return .wrong }
+        if let end = offTimeFlashEnds[midi], end > clock { return .offTime }
         if let hand = presses[midi]?.hand { return .held(hand) }
         if let hand = autoLit[midi] { return .auto(hand) }
         return nil
@@ -170,6 +176,8 @@ private struct KeyboardDrawing {
         switch light {
         case .wrong:
             colour = look.wrongKey
+        case .offTime:
+            colour = look.offTime
         case let .held(hand):
             colour = look.hand(hand)
         case let .auto(hand):

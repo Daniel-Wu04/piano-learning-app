@@ -25,6 +25,23 @@ struct CountdownOverlay: View {
             .accessibilityLabel("\(seconds)")
             .accessibilityIdentifier("countdown")
         }
+        // After a rewind caused by timing: "Too fast" or "Too slow", where the countdown number was.
+        if let message = model.rewindMessage {
+            let look = Theme.look
+            Text(look.label(message.text))
+                .font(look.display(64))
+                .foregroundStyle(look.offTime)
+                .lineLimit(1)
+                .padding(.horizontal, 40)
+                .padding(.vertical, 20)
+                .background(look.labelPlate, in: CutCornerShape(cut: 18))
+                .overlay(CutCornerShape(cut: 18).strokeBorder(look.offTime, lineWidth: 1))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(message.text)
+                .accessibilityIdentifier("rewind-message")
+        }
     }
 
     /// The number in the accent colour with the look's offset edges in the two hand colours

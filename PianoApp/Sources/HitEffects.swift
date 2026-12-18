@@ -19,6 +19,8 @@ struct HitEffects {
     let autoLit: [Int: Hand]
     /// False under Reduce Motion: no streaks and no bars (the rising light stays).
     let showsMotion: Bool
+    /// "late 0.18s", "early 0.18s" or "missed" over a key, drawn by `drawLabels`.
+    var labels: [PracticeModel.TimingLabel] = []
 
     // MARK: Streaks
 
@@ -74,6 +76,51 @@ struct HitEffects {
             let age = clock - mark.time
             guard age >= 0, age < Self.streakLife, layout.contains(mark.midi) else { continue }
             drawStreaks(mark, age: age, from: CGPoint(x: keyCentre(mark.midi, size: size), y: lineY), in: bright)
+        }
+    }
+
+    // MARK: Timing labels
+
+    /// The label's centre sits this far above the landing line.
+    private static let labelLift = 36.0
+    /// How far a label floats up over its life, in points (not at all under Reduce Motion).
+    private static let labelRise = 16.0
+    private static let labelFontSize = 15.0
+    private static let labelPadding = CGSize(width: 7, height: 2)
+    private static let labelCut = 5.0
+    /// A label fades out over this last share of its life.
+    private static let labelFadeShare = 0.3
+
+    /// Each timing label over its key just above the landing line, on the look's dark plate: early and
+    /// late in the off-time colour, missed in the wrong-key colour. It rises a little and fades out at
+    /// the end of its life; under Reduce Motion it stays where it is. Kept inside the view's width.
+    func drawLabels(in context: GraphicsContext, size: CGSize) {
+        let look = Theme.look
+        let lifetime = PracticeModel.timingLabelLifetime
+        for label in labels.sorted(by: { $0.time < $1.time }) where layout.contains(label.midi) {
+            let age = clock - label.time
+            guard age >= 0, age <= lifetime else { continue }
+            let colour = label.kind == .missed ? look.wrongKey : look.offTime
+            let text = context.resolve(
+                Text(label.text).font(look.body(Self.labelFontSize, bold: true)).foregroundStyle(colour)
+            )
+            let measured = text.measure(in: CGSize(width: size.width, height: 100))
+            let half = measured.width / 2 + Self.labelPadding.width
+            let centreX = min(max(keyCentre(label.midi, size: size), half), max(size.width - half, half))
+            let rise = showsMotion ? Self.labelRise * age / lifetime : 0
+            let centre = CGPoint(x: centreX, y: size.height - Self.labelLift - rise)
+            let plate = CGRect(
+                x: centre.x - half,
+                y: centre.y - measured.height / 2 - Self.labelPadding.height,
+                width: 2 * half,
+                height: measured.height + 2 * Self.labelPadding.height
+            )
+            var layer = context
+            layer.opacity = min(1, (lifetime - age) / (lifetime * Self.labelFadeShare))
+            let platePath = Path.cutCorner(in: plate, cut: Self.labelCut)
+            layer.fill(platePath, with: .color(look.labelPlate))
+            layer.stroke(platePath, with: .color(colour.opacity(0.7)), lineWidth: 1)
+            layer.draw(text, at: centre, anchor: .center)
         }
     }
 

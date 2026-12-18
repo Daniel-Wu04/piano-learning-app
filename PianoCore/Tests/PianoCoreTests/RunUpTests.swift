@@ -148,7 +148,7 @@ struct RunUpTests {
         _ = session.advance(by: 3.0)
         #expect(near(session.songTime, 1.5))
         let tooEarly = session.keyDown(62)
-        #expect(tooEarly == [.wrong(midi: 62)])
+        #expect(tooEarly == [.offTime(noteIndex: 1, offset: -0.5)])
     }
 
     @Test func aSongWhoseFirstNoteStartsBeforeZeroIsJudgedFromThatNote() throws {

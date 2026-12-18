@@ -135,7 +135,7 @@ struct PaceModeTests {
         _ = wait.keyDown(60)
         _ = wait.advance(by: 1.5)
         let tooEarly = wait.keyDown(62)
-        #expect(tooEarly == [.wrong(midi: 62)])
+        #expect(tooEarly == [.offTime(noteIndex: 1, offset: -1.5)])
     }
 
     // MARK: The other hand

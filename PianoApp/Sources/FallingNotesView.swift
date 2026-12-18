@@ -44,7 +44,8 @@ struct FallingNotesView: View {
                 marks: model.hitMarks,
                 presses: model.presses,
                 autoLit: model.autoLit,
-                showsMotion: !reduceMotion
+                showsMotion: !reduceMotion,
+                labels: Array(model.timingLabels.values)
             ),
             shake: reduceMotion ? 0 : HitEffects.shakeOffset(wrongFlashEnds: model.wrongFlashEnds, clock: clock)
         )
@@ -206,6 +207,8 @@ private struct FallingNotesDrawing {
         }
         effects.draw(in: context, size: size)
         drawLandingLine(in: context, size: size)
+        // Over everything, so the early / late / missed labels read over the notes and the effects.
+        effects.drawLabels(in: context, size: size)
     }
 
     // MARK: Background and grid

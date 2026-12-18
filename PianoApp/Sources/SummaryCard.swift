@@ -10,6 +10,10 @@ struct SummaryCard: View {
     let summary: Summary
     let playAgain: () -> Void
     let backToSongs: () -> Void
+    /// Where the player slipped most, most first (`PracticeModel.worstBars`): one row each, except in Listen.
+    var worstBars: [PracticeModel.WorstBar] = []
+    /// "Loop it" on a row: loops that bar.
+    var loopBar: (Int) -> Void = { _ in }
 
     var body: some View {
         let look = Theme.look
@@ -40,6 +44,24 @@ struct SummaryCard: View {
                     .foregroundStyle(look.accent)
             }
 
+            if mode != .listen, !worstBars.isEmpty {
+                // A grid, not rows with a spacer, so the card keeps its own width and the buttons line up.
+                Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 6) {
+                    ForEach(worstBars, id: \.bar) { worst in
+                        GridRow {
+                            Text(Self.row(worst))
+                                .font(look.body(17))
+                                .foregroundStyle(look.text)
+                                .lineLimit(1)
+                                .accessibilityIdentifier("summary-bar-\(worst.bar)")
+                            Button("Loop it") { loopBar(worst.bar) }
+                                .buttonStyle(LookButtonStyle(kind: .secondary))
+                                .accessibilityIdentifier("summary-loop-\(worst.bar)")
+                        }
+                    }
+                }
+            }
+
             HStack(spacing: 14) {
                 Button("Play again", action: playAgain)
                     .buttonStyle(LookButtonStyle(kind: .primary))
@@ -61,5 +83,10 @@ struct SummaryCard: View {
     /// "1 wrong note", "0 wrong notes".
     private static func count(_ number: Int, _ one: String, _ many: String) -> String {
         "\(number) \(number == 1 ? one : many)"
+    }
+
+    /// "Bar 12 · 4 slips · mostly late", "Bar 3 · 1 slip · mostly wrong keys".
+    private static func row(_ worst: PracticeModel.WorstBar) -> String {
+        "Bar \(worst.bar) · \(count(worst.count, "slip", "slips")) · mostly \(worst.kind.word)"
     }
 }

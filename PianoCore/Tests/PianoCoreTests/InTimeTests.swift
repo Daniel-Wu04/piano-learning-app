@@ -60,13 +60,13 @@ struct InTimeTests {
         let song = try makeSong([note(62, 2, 0.25), note(64, 10, 0.25)])
         var session = PracticeSession(song: song, settings: settings(.inTime))
         _ = session.advance(by: 1.5) // 0.5 s early
-        #expect(session.keyDown(62) == [.wrong(midi: 62)])
+        #expect(session.keyDown(62) == [.offTime(noteIndex: 0, offset: -0.5)])
         _ = session.advance(by: 0.25) // 1.75: 0.25 s early
-        #expect(session.keyDown(62) == [.wrong(midi: 62)])
+        #expect(session.keyDown(62) == [.offTime(noteIndex: 0, offset: -0.25)])
         _ = session.advance(by: 0.125) // 1.875: 0.125 s early
         #expect(session.keyDown(61) == [.wrong(midi: 61)]) // right time, wrong key
         #expect(session.keyDown(62) == [.hit(noteIndex: 0)])
-        #expect(session.wrongCount == 3)
+        #expect(session.wrongCount == 1)
     }
 
     @Test func aPressHitsTheNearestUnhitNoteOfThatKey() throws {
