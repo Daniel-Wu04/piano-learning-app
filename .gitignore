@@ -1,0 +1,9 @@
+songs/
+*.mp4
+.DS_Store
+node_modules/
+.build/
+.swiftpm/
+PianoApp/PianoApp.xcodeproj/
+DerivedData/
+xcuserdata/

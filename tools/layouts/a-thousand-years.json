@@ -1,0 +1,32 @@
+{
+  "keyWidth": 71.12,
+  "firstKeyX": -0.09,
+  "lowestWhiteMidi": 40,
+  "whiteKeyCount": 27,
+  "whiteNoteWidth": 66,
+  "blackNoteWidth": 43,
+  "blackOffsets": {
+    "1": 64.2,
+    "3": 147.7,
+    "6": 272.6,
+    "8": 354.6,
+    "10": 436.6
+  },
+  "rows": {
+    "notes": 539,
+    "blackKeys": 739
+  },
+  "barStrip": {
+    "top": 419
+  },
+  "colours": {
+    "R": {
+      "white": [67, 184, 212],
+      "black": [40, 110, 127]
+    },
+    "L": {
+      "white": [255, 213, 17],
+      "black": [153, 128, 10]
+    }
+  }
+}

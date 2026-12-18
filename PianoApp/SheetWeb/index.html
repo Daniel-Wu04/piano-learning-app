@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Sheet music</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    background: rgb(7, 6, 15);
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* The score is one long line: this element scrolls sideways, never up and down. Only the script
+     scrolls it (scrollLeft): it follows the cursor, and while a finger drags the score it follows the
+     finger through the song (sheet.js posts the drag to the app). The browser itself must not scroll
+     it from touch, so the overflow stays hidden and touch-action none keeps the pointer moves of a
+     drag arriving at the page. Taps still reach the page. */
+  #score {
+    position: relative;
+    box-sizing: border-box;
+    height: 100%;
+    overflow-x: hidden;
+    overflow-y: hidden;
+    touch-action: none;
+    scrollbar-width: none;
+    background: rgb(7, 6, 15);
+  }
+  #score::-webkit-scrollbar {
+    display: none;
+  }
+  /* Bar numbers in dim italics, so they are not read as finger numbers. */
+  #score .osmd-measure-number text {
+    fill: rgb(142, 163, 199);
+    font-style: italic;
+  }
+  /* Grace-note finger numbers (drawn by Vexflow) in the same face as the other finger numbers. */
+  #score .vf-modifiers text {
+    font-family: "Times New Roman", Times, serif;
+    font-weight: normal;
+  }
+  /* The current place in the song: a translucent yellow band over both staves. */
+  #sheet-cursor {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+    display: none;
+    background: rgba(252, 238, 10, 0.22);
+    border-left: 2px solid rgba(252, 238, 10, 0.85);
+    box-sizing: border-box;
+    border-radius: 2px;
+    pointer-events: none;
+    will-change: transform;
+    z-index: 5;
+  }
+</style>
+</head>
+<body>
+<div id="score"></div>
+<script src="opensheetmusicdisplay.min.js"></script>
+<script src="sheet.js"></script>
+</body>
+</html>

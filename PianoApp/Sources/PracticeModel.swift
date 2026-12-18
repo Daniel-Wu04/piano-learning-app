@@ -1,0 +1,915 @@
+import Foundation
+import Observation
+import OSLog
+import PianoCore
+
+/// All UI state of the practice screen. Every practice rule lives in `PracticeSession`;
+/// this class only feeds it time, key presses and settings, and keeps what the screen needs to
+/// draw: which keys are held, which flashed red, which the app is sounding, and whether the song
+/// is playing or paused.
+@MainActor
+@Observable
+final class PracticeModel {
+    /// How long a wrong key stays red.
+    static let wrongFlashDuration = 0.3
+    /// One frame never moves the song by more than this many real seconds.
+    static let maxFrameStep = 0.1
+    /// The speed control moves in steps of this many percent.
+    static let speedStepPercent = 5
+    /// Notes starting this close to the song time can belong to the step that is waiting
+    /// (`PracticeSession` groups notes starting within 0.03 s into one step).
+    private static let stepWindow = 0.031
+    /// Looks back this far, from where the song stood before the events came, for the note behind an
+    /// `.autoOn` event (in the timed modes one frame moves the song at most `maxFrameStep * 1.5` seconds).
+    private static let autoNoteLookback = 0.5
+    /// The song time when the last batch of events had been applied. In My pace one frame can slide
+    /// the song over several seconds, so the notes it started lie between this and the new song time.
+    @ObservationIgnored private var songTimeAfterLastEvents = -Double.infinity
+    /// The bar the song was in when the last batch of events had been applied (Sustain): the index of
+    /// the last bar start at or before the song time, -1 before the first.
+    @ObservationIgnored private var barAfterLastEvents = -1
+    /// Two song times closer than this are the same moment.
+    private static let sameMoment = 1e-6
+    /// A drag stops this many song seconds short of the end of the song.
+    private static let scrubEndMargin = 0.05
+
+    /// A key the player is holding. `hand` is set once the press hit a note.
+    struct KeyPress: Equatable {
+        var hand: Hand?
+    }
+
+    /// A key the player has to press now, with what the note says about it.
+    struct PendingKey: Equatable, Identifiable {
+        let midi: Int
+        let hand: Hand
+        let finger: Int?
+        /// Whether the finger number shows on the key, under the finger setting (`fingerDisplay`).
+        let showsFinger: Bool
+        var id: Int { midi }
+    }
+
+    /// A note that just sounded at the landing line, for the hit effect: the player hit it
+    /// (`byPlayer`) or the app played it.
+    struct HitMark: Equatable {
+        let midi: Int
+        let hand: Hand
+        /// Real time (`clock` scale) at which it sounded.
+        let time: Double
+        let byPlayer: Bool
+    }
+
+    /// A hit mark is kept this many real seconds: the longest a hit effect may last.
+    static let hitMarkLifetime = 0.8
+
+    let song: Song
+    /// The song's file name without `.json`, the key its choices are remembered under.
+    let songID: String?
+    let layout: KeyLayout
+
+    private(set) var session: PracticeSession
+    /// A copy of `session.settings`, changed only when a setting changes. The controls read this,
+    /// not `session`: `session` changes every frame while the song runs, and a segmented picker
+    /// redrawn every frame drops every tap.
+    private(set) var settings: Settings
+    private(set) var isPlaying: Bool
+    /// Real seconds (display link timestamp); drives the pulsing outline and the red flash.
+    private(set) var clock: Double = 0
+    /// Keys under a finger right now.
+    private(set) var presses: [Int: KeyPress] = [:]
+    /// Wrong keys, with the `clock` value at which their red flash ends.
+    private(set) var wrongFlashEnds: [Int: Double] = [:]
+    /// Keys sounding because of the app (Listen mode, and the hand the player is not playing),
+    /// with the hand of the note. Set by `.autoOn`, cleared by `.autoOff`.
+    private(set) var autoLit: [Int: Hand] = [:]
+    /// Set when the song ends (the session's `.finished` event), with the way it was played then.
+    private(set) var finishedSummary: Summary?
+    private(set) var finishedMode: PlayMode?
+    /// The section being looped, as bar numbers; nil when no loop is on.
+    private(set) var loopBars: LoopBars?
+    /// Letters on falling notes.
+    private(set) var showNoteLetters: Bool
+    /// When finger numbers show on falling notes and on keys: never, where the hand moves, or always.
+    private(set) var fingerDisplay: FingerDisplay
+    /// The notes sounded in the last `hitMarkLifetime` seconds, oldest first, for the hit effect.
+    private(set) var hitMarks: [HitMark] = []
+    /// Hit marks made so far, for the UI tests.
+    private(set) var hitMarksStarted = 0
+    /// What the area above the keyboard shows. Always `.keys` for a song without sheet files.
+    private(set) var display: NotesDisplay
+    /// True from the first time the sheet music was chosen: the sheet view is made then and kept.
+    private(set) var sheetRequested: Bool
+    /// The notes the sheet music draws in colour, from the engine's hits and misses.
+    private(set) var sheetNoteStates = SheetNoteStates()
+    /// Counts the times song time jumped (seek, restart, loop), so the sheet music finds its place again.
+    private(set) var timelineJumps = 0
+    /// The sheet music files of this song; nil when it has none.
+    let sheetFiles: SheetFiles?
+    /// What the sheet music page answered to loading the score; nil until it answered.
+    private(set) var sheetLoad: SheetLoadResult?
+    /// Key-down events received from the key inputs (on-screen keyboard and piano), for the UI tests.
+    private(set) var keyDownCount = 0
+    /// Red flashes started (one per wrong key), for the UI tests: a flash is shorter than one tap of
+    /// the UI tests takes, so they cannot always see it while it lasts.
+    private(set) var wrongFlashesStarted = 0
+    /// True while a finger drags through the song (falling notes or sheet music). The song does not
+    /// advance meanwhile, and `isPlaying` keeps its value, so the song carries on when the finger lifts.
+    private(set) var isScrubbing = false
+    /// Rewind on mistakes: three wrong keys in three seconds send the song back (Wait for me, Play in
+    /// time and My pace). Whole app; a launch option wins for that launch.
+    private(set) var rewindOnMistakes: Bool
+    /// Where a rewind lands. Whole app; a launch option wins for that launch.
+    private(set) var rewindMethod: RewindMethod
+    /// Sustain: a key the app plays is held past the end of its drawn note, until the next bar line.
+    /// Whole app; a launch option wins for that launch.
+    private(set) var sustainAutoNotes: Bool
+    /// Keys whose note the engine has ended but whose note-off has not been sent yet (Sustain).
+    /// Changes while the song runs, so no view that holds controls may read it.
+    private var heldKeys: Set<Int> = []
+    /// Real time (`clock` scale) at which the countdown after a rewind ends; nil when none runs.
+    /// While it is set the song does not advance and the player's keys are not judged.
+    private(set) var countdownEnds: Double?
+    /// Rewinds so far, for the UI tests.
+    private(set) var rewindCount = 0
+    /// True from opening the song until the player starts it (the Start button, play or restart).
+    /// The song stands still meanwhile and keys are not judged.
+    private(set) var awaitingStart: Bool
+
+    @ObservationIgnored let onScreenInput = OnScreenKeyInput()
+    @ObservationIgnored private let output: any NoteOutput
+    @ObservationIgnored private let pianoInput: (any KeyInput)?
+    @ObservationIgnored private let preferences: PracticePreferences
+    @ObservationIgnored private let autohit: Bool
+    @ObservationIgnored private let autohitSkip: Int?
+    /// The start of every note, for snapping where a drag through the song lands.
+    @ObservationIgnored private let noteStarts: [Double]
+    /// Indices of the notes where a hand takes a new position (`HandShift`), found once.
+    @ObservationIgnored let shiftNotes: Set<Int>
+    /// `-autohit-skip`: indices of the player notes autohit leaves out in Play in time.
+    @ObservationIgnored private var autohitSkipped: Set<Int> = []
+    /// The wrong keys of the last few seconds, for Rewind on mistakes.
+    @ObservationIgnored private var mistakes = MistakeRewind()
+    @ObservationIgnored private let frameClock = FrameClock()
+    @ObservationIgnored private var lastTimestamp: Double?
+    private static let log = Logger(subsystem: "app.pianolearning.ipad", category: "practice")
+
+    /// The key inputs wired to this model: the on-screen keyboard and, when given, the piano.
+    /// Both go through the same `keyDown` / `keyUp`.
+    private var inputs: [any KeyInput] {
+        if let pianoInput { return [onScreenInput, pianoInput] }
+        return [onScreenInput]
+    }
+
+    /// The starting choices are the remembered ones for `songID`, with the launch options on top.
+    /// Nothing is saved here: a launch option lasts for that launch only.
+    /// `sheet` is where the song's sheet music files are, when it has some.
+    init(
+        song: Song,
+        songID: String? = nil,
+        sheet: SheetFiles? = nil,
+        options: LaunchOptions = LaunchOptions(),
+        output: any NoteOutput = NullNoteOutput(),
+        pianoInput: (any KeyInput)? = nil,
+        preferences: PracticePreferences = PracticePreferences()
+    ) {
+        self.song = song
+        self.songID = songID
+        self.layout = KeyLayout.fitting(song)
+        self.output = output
+        self.pianoInput = pianoInput
+        self.preferences = preferences
+        self.autohit = options.autohit
+        self.autohitSkip = options.autohitSkip
+        self.noteStarts = song.notes.map(\.start)
+        self.shiftNotes = HandShift.noteIndices(in: song.notes)
+        // A song opens standing still with the Start button. `-autostart` and `-autohit` start it at
+        // once; `-paused` opens it paused without the button (scripts and tests).
+        let awaitingStart = !options.autostart && !options.autohit && !options.paused
+        self.awaitingStart = awaitingStart
+        self.isPlaying = !options.paused && !awaitingStart
+        self.showNoteLetters = options.letters ?? preferences.showsNoteLetters()
+        self.fingerDisplay = options.fingers ?? preferences.fingerDisplay()
+        self.rewindOnMistakes = options.rewind ?? preferences.rewindsOnMistakes()
+        self.rewindMethod = options.rewindMethod ?? preferences.rewindMethod()
+        self.sustainAutoNotes = options.sustain ?? preferences.sustainsAutoNotes()
+        self.sheetFiles = sheet
+        let chosenDisplay = options.view ?? preferences.notesDisplay()
+        self.display = sheet == nil ? .keys : chosenDisplay
+        self.sheetRequested = sheet != nil && chosenDisplay == .sheet
+
+        let remembered = songID.map { preferences.choices(forSong: $0) } ?? SongChoices()
+        let bars = Self.validLoop(options.loop ?? remembered.loop, in: song)
+        let settings = Settings(
+            mode: options.mode ?? remembered.mode,
+            hands: options.hands ?? remembered.hands,
+            speed: options.speed ?? remembered.speed,
+            loop: bars.map { song.bars[$0.from - 1]...song.bars[$0.to] }
+        )
+        self.loopBars = bars
+        self.settings = settings
+        self.session = PracticeSession(song: song, settings: settings)
+        rebuildAutohit()
+        // A loop starts the song at its first bar; `-seek` then wins.
+        if let loop = settings.loop {
+            applyReset(session.seek(to: loop.lowerBound))
+        }
+        if let seek = options.seek {
+            applyReset(session.seek(to: seek))
+        }
+    }
+
+    /// The loop when it names bars this song has (and its bar lines run forward), else nil.
+    private static func validLoop(_ loop: LoopBars?, in song: Song) -> LoopBars? {
+        guard let loop, loop.from >= 1, loop.to >= loop.from, loop.to < song.bars.count,
+              song.bars[loop.from - 1] <= song.bars[loop.to] else { return nil }
+        return loop
+    }
+
+    // MARK: Running
+
+    /// Starts the frame clock and the key inputs. Called when the screen appears.
+    func start() {
+        lastTimestamp = nil
+        for input in inputs {
+            input.start { [weak self] event in self?.handle(event) }
+        }
+        frameClock.start { [weak self] timestamp in self?.frame(timestamp: timestamp) }
+    }
+
+    /// Stops everything the model started, silences the output and clears the keys the app lit.
+    /// Called when the screen goes.
+    func stop() {
+        frameClock.stop()
+        for input in inputs { input.stop() }
+        silenceOutput()
+        autoLit = [:]
+    }
+
+    /// One screen refresh. `timestamp` is real time in seconds.
+    func frame(timestamp: Double) {
+        let elapsed = lastTimestamp.map { min(max(timestamp - $0, 0), Self.maxFrameStep) } ?? 0
+        lastTimestamp = timestamp
+        clock = timestamp
+        wrongFlashEnds = wrongFlashEnds.filter { $0.value > timestamp }
+        if let oldest = hitMarks.first, timestamp - oldest.time > Self.hitMarkLifetime {
+            hitMarks.removeAll { timestamp - $0.time > Self.hitMarkLifetime }
+        }
+        // The countdown runs on real time, whether the song is paused or not.
+        if let ends = countdownEnds, ends <= timestamp { countdownEnds = nil }
+        guard isPlaying, !isScrubbing, countdownEnds == nil else { return }
+        if autohit && session.settings.mode == .inTime {
+            advanceAutohitting(elapsed: elapsed)
+        } else {
+            apply(session.advance(by: elapsed), from: .time)
+            if autohit { pressPendingKeys() }
+        }
+    }
+
+    /// The player starts the song that was just opened.
+    func beginSong() {
+        guard awaitingStart else { return }
+        awaitingStart = false
+        isPlaying = true
+    }
+
+    func togglePlaying() {
+        guard !session.isFinished else { return }
+        if awaitingStart {
+            beginSong()
+            return
+        }
+        isPlaying.toggle()
+        if !isPlaying {
+            silenceOutput()
+            autoLit = [:]
+        }
+    }
+
+    func restart() {
+        awaitingStart = false
+        cancelCountdown()
+        applyReset(session.restart())
+        sheetNoteStates = SheetNoteStates()
+        timelineJumps += 1
+        presses = [:]
+        wrongFlashEnds = [:]
+        autoLit = [:]
+        finishedSummary = nil
+        finishedMode = nil
+        isPlaying = true
+    }
+
+    /// Jumps to `time` (song seconds). A finished song becomes playable again. A countdown after a
+    /// rewind is cancelled: the player chose another place.
+    func seek(to time: Double) {
+        cancelCountdown()
+        jump(to: time)
+    }
+
+    /// The jump itself, with the countdown left alone (the rewind's own jump must not cancel the
+    /// countdown it is about to start). A paused song sounds nothing after the jump, and no key
+    /// stays lit.
+    private func jump(to time: Double) {
+        autoLit = [:]
+        finishedSummary = nil
+        finishedMode = nil
+        applyReset(session.seek(to: time))
+        if !isPlaying {
+            silenceOutput()
+            autoLit = [:]
+        }
+        timelineJumps += 1
+        resyncSheetNoteStates()
+    }
+
+    /// A finger went down on the notes and started to drag: silences what the app was sounding and
+    /// holds the song still. Whether the song was playing is not touched.
+    func beginScrub() {
+        cancelCountdown()
+        isScrubbing = true
+        silenceOutput()
+        autoLit = [:]
+    }
+
+    /// The finger is now at `time` (song seconds): the song jumps there, kept between the count-in
+    /// and just short of the end of the song (a drag cannot finish the song while the finger is down).
+    func scrub(to time: Double) {
+        guard time.isFinite else { return }
+        let lowest = -settings.leadIn
+        let highest = max(song.endTime - Self.scrubEndMargin, lowest)
+        seek(to: min(max(time, lowest), highest))
+    }
+
+    /// The finger lifted: the song lands on the bar start or note start nearby, else where it is,
+    /// and moves again if it was playing.
+    func endScrub() {
+        seek(to: ScrubSnap.landing(for: session.songTime, bars: song.bars, noteStarts: noteStarts))
+        isScrubbing = false
+    }
+
+    /// Jumps to a place on the whole song: 0 is the start, 1 is the end.
+    func seek(toFraction fraction: Double) {
+        guard fraction.isFinite else { return }
+        seek(to: min(max(fraction, 0), 1) * song.endTime)
+    }
+
+    // MARK: Choices
+
+    /// Whether the song has sheet music to switch to.
+    var hasSheet: Bool { sheetFiles != nil }
+
+    var mode: PlayMode { settings.mode }
+    var hands: HandSelection { settings.hands }
+    var speed: Double { settings.speed }
+    /// Speed as a whole percent, for the speed control.
+    var speedPercent: Int { Int((speed * 100).rounded()) }
+
+    /// A loop needs at least two bar lines (one whole bar).
+    var canLoop: Bool { song.bars.count >= 2 }
+    /// The last bar number a loop can name.
+    var lastBar: Int { max(song.bars.count - 1, 0) }
+
+    /// The hands whose notes are drawn dim: the one the player is not practising.
+    var dimmedHands: Set<Hand> {
+        guard session.settings.mode != .listen else { return [] }
+        switch session.settings.hands {
+        case .both: return []
+        case .left: return [.right]
+        case .right: return [.left]
+        }
+    }
+
+    func setMode(_ mode: PlayMode) {
+        guard mode != session.settings.mode else { return }
+        change { $0.mode = mode }
+        if let songID { preferences.setMode(mode, forSong: songID) }
+    }
+
+    func setHands(_ hands: HandSelection) {
+        guard hands != session.settings.hands else { return }
+        change { $0.hands = hands }
+        if let songID { preferences.setHands(hands, forSong: songID) }
+    }
+
+    /// Sets the speed (1 = full speed); the engine keeps it between 0.25 and 1.5.
+    func setSpeed(_ speed: Double) {
+        change { $0.speed = speed }
+        if let songID { preferences.setSpeed(session.settings.speed, forSong: songID) }
+    }
+
+    /// Moves the speed by `steps` times `speedStepPercent` percent, staying on whole steps.
+    func stepSpeed(by steps: Int) {
+        let range = Settings.speedRange
+        let lowest = Int((range.lowerBound * 100).rounded())
+        let highest = Int((range.upperBound * 100).rounded())
+        let target = speedPercent + steps * Self.speedStepPercent
+        setSpeed(Double(min(max(target, lowest), highest)) / 100)
+    }
+
+    /// Loops bars `from` to `to` (both included) and jumps to the start of bar `from`.
+    func setLoop(from: Int, to: Int) {
+        guard canLoop else { return }
+        let low = min(max(from, 1), lastBar)
+        let high = min(max(to, low), lastBar)
+        guard song.bars[low - 1] <= song.bars[high] else { return }
+        let range = song.bars[low - 1]...song.bars[high]
+        loopBars = LoopBars(from: low, to: high)
+        change { $0.loop = range }
+        if let songID { preferences.setLoop(loopBars, forSong: songID) }
+        seek(to: range.lowerBound)
+    }
+
+    func clearLoop() {
+        loopBars = nil
+        change { $0.loop = nil }
+        if let songID { preferences.setLoop(nil, forSong: songID) }
+    }
+
+    func setShowNoteLetters(_ value: Bool) {
+        showNoteLetters = value
+        preferences.setShowsNoteLetters(value)
+    }
+
+    /// Sets when finger numbers show and remembers the choice for the whole app.
+    func setFingerDisplay(_ value: FingerDisplay) {
+        fingerDisplay = value
+        preferences.setFingerDisplay(value)
+    }
+
+    /// Finger numbers show somewhere (at hand shifts or always). The sheet music reads this.
+    var showFingerNumbers: Bool { fingerDisplay != .off }
+
+    /// The on/off form of `setFingerDisplay`: on is "always".
+    func setShowFingerNumbers(_ value: Bool) {
+        setFingerDisplay(value ? .always : .off)
+    }
+
+    /// Whether the finger number of note `index` shows, under the finger setting. False for a note
+    /// without a finger.
+    func showsFinger(forNote index: Int) -> Bool {
+        guard song.notes.indices.contains(index), song.notes[index].finger != nil else { return false }
+        switch fingerDisplay {
+        case .off: return false
+        case .shifts: return shiftNotes.contains(index)
+        case .always: return true
+        }
+    }
+
+    /// Switches Rewind on mistakes on or off and remembers the choice for the whole app.
+    /// Switching it off cancels a countdown that is running.
+    func setRewindOnMistakes(_ value: Bool) {
+        rewindOnMistakes = value
+        preferences.setRewindsOnMistakes(value)
+        if !value { cancelCountdown() }
+    }
+
+    /// Chooses where a rewind lands and remembers the choice for the whole app.
+    func setRewindMethod(_ method: RewindMethod) {
+        rewindMethod = method
+        preferences.setRewindMethod(method)
+    }
+
+    /// Switches Sustain on or off and remembers the choice for the whole app. Switching it off lets go
+    /// of the keys held so far.
+    func setSustainAutoNotes(_ value: Bool) {
+        sustainAutoNotes = value
+        preferences.setSustainsAutoNotes(value)
+        if !value { releaseHeldKeys() }
+    }
+
+    /// Shows the falling notes or the sheet music, and remembers the choice for the whole app.
+    /// A song without sheet files stays on the keys.
+    func setDisplay(_ newDisplay: NotesDisplay) {
+        guard hasSheet, newDisplay != display else { return }
+        display = newDisplay
+        if newDisplay == .sheet { sheetRequested = true }
+        preferences.setNotesDisplay(newDisplay)
+    }
+
+    /// Hands new settings to the session. A new mode or hands switches everything the app was sounding off.
+    private func change(_ edit: (inout Settings) -> Void) {
+        let old = session.settings
+        var new = old
+        edit(&new)
+        guard new != old else { return }
+        if new.mode != old.mode || new.hands != old.hands { autoLit = [:] }
+        applyReset(session.apply(new))
+        settings = session.settings
+        rebuildAutohit()
+    }
+
+    // MARK: Key presses
+
+    func keyDown(_ midi: Int) {
+        presses[midi] = KeyPress()
+        // During the countdown, and before the song was started, the key lights up but is not
+        // judged: no hit, no wrong, no mistake.
+        guard countdownEnds == nil, !awaitingStart else { return }
+        apply(session.keyDown(midi), from: .keys)
+    }
+
+    func keyUp(_ midi: Int) {
+        presses[midi] = nil
+        apply(session.keyUp(midi), from: .keys)
+    }
+
+    private func handle(_ event: KeyEvent) {
+        switch event {
+        case let .down(midi):
+            keyDownCount += 1
+            keyDown(midi)
+        case let .up(midi): keyUp(midi)
+        }
+    }
+
+    // MARK: Sheet music
+
+    /// The sheet music page answered: the score loaded (`result.ok`) or could not be shown.
+    func sheetDidFinishLoading(_ result: SheetLoadResult) {
+        sheetLoad = result
+    }
+
+    // MARK: Autohit
+
+    /// `-autohit` in Wait for me: press every key the song is waiting for, as if a player did.
+    private func pressPendingKeys() {
+        var rounds = 0
+        while session.isWaiting, rounds < 64 {
+            rounds += 1
+            for midi in session.pendingKeys.sorted() {
+                keyDown(midi)
+                keyUp(midi)
+            }
+        }
+    }
+
+    /// Whether the player (not the app) plays this note under the current settings.
+    private func isPlayerNote(_ note: Note) -> Bool {
+        switch session.settings.mode {
+        case .listen: return false
+        case .wait, .inTime, .pace:
+            switch session.settings.hands {
+            case .both: return true
+            case .left: return note.hand == .left
+            case .right: return note.hand == .right
+            }
+        }
+    }
+
+    /// Works out which player notes `-autohit-skip` leaves out: every n-th, counting from 1 in song order.
+    private func rebuildAutohit() {
+        autohitSkipped = []
+        guard let skip = autohitSkip, skip >= 1 else { return }
+        var ordinal = 0
+        for (index, note) in song.notes.enumerated() where isPlayerNote(note) {
+            ordinal += 1
+            if ordinal % skip == 0 { autohitSkipped.insert(index) }
+        }
+    }
+
+    /// `-autohit` in Play in time: moves song time forward in pieces so that each player note is
+    /// pressed exactly at its start time, whatever the frame length.
+    private func advanceAutohitting(elapsed: Double) {
+        let speed = session.settings.speed
+        var remaining = elapsed * speed
+        var pieces = 0
+        while !session.isFinished, pieces < 4096 {
+            pieces += 1
+            let time = session.songTime
+            guard let target = nextAutohitStart(from: time, within: remaining), target - time <= remaining + Self.sameMoment else {
+                apply(session.advance(by: remaining / speed), from: .time)
+                return
+            }
+            let step = max(target - time, 0)
+            apply(session.advance(by: step / speed), from: .time)
+            remaining = max(remaining - step, 0)
+            guard !session.isFinished else { return }
+            pressAutohitNotes(at: session.songTime)
+        }
+    }
+
+    /// Start of the earliest player note still to press that begins no later than `lookahead` song seconds ahead.
+    private func nextAutohitStart(from time: Double, within lookahead: Double) -> Double? {
+        var earliest: Double?
+        for (index, note) in song.notes(overlapping: time...(time + lookahead + Self.sameMoment)) {
+            guard isAutohitDue(index, note), note.start >= time - Self.sameMoment else { continue }
+            if earliest == nil || note.start < earliest! { earliest = note.start }
+        }
+        return earliest
+    }
+
+    private func pressAutohitNotes(at time: Double) {
+        let due = song.notes(overlapping: time...time).filter { entry in
+            isAutohitDue(entry.index, entry.note) && abs(entry.note.start - time) <= Self.sameMoment
+        }
+        for entry in due {
+            keyDown(entry.note.midi)
+            keyUp(entry.note.midi)
+        }
+    }
+
+    /// A player note that has not been pressed and that `-autohit-skip` does not leave out.
+    private func isAutohitDue(_ index: Int, _ note: Note) -> Bool {
+        isPlayerNote(note) && session.status(ofNote: index) == .upcoming && !autohitSkipped.contains(index)
+    }
+
+    // MARK: Events
+
+    /// Where a batch of events came from. Sustain holds the keys the engine ends on its own, not the
+    /// ones it ends because it silenced everything.
+    private enum EventSource {
+        /// `session.advance`: the song moved on in time.
+        case time
+        /// A key press.
+        case keys
+        /// A seek, a restart or a settings change: the engine stopped everything it was sounding.
+        case reset
+    }
+
+    /// Applies the events of a seek, a restart or a settings change. The held keys go first, so the
+    /// note-offs the engine sends for its own keys are the only ones left to send.
+    private func applyReset(_ events: @autoclosure () -> [Event]) {
+        releaseHeldKeys()
+        apply(events(), from: .reset)
+    }
+
+    private func apply(_ events: [Event], from source: EventSource) {
+        var looped = false
+        // The song time of the first of the three wrong keys, once the third has come.
+        var rewindFrom: Double?
+        for event in events {
+            switch event {
+            case let .autoOn(midi, velocity):
+                let hand = hand(ofAutoNote: midi)
+                autoLit[midi] = hand
+                // The key is still down from its last note: the piano must let go of it before it can
+                // start it again.
+                if heldKeys.remove(midi) != nil { output.noteOff(midi: midi) }
+                output.noteOn(midi: midi, velocity: velocity)
+                addHitMark(midi: midi, hand: hand, byPlayer: false)
+            case let .autoOff(midi):
+                autoLit[midi] = nil
+                if source != .reset && sustainIsActive {
+                    heldKeys.insert(midi)
+                } else {
+                    output.noteOff(midi: midi)
+                }
+            case let .hit(noteIndex):
+                let note = song.notes[noteIndex]
+                if presses[note.midi] != nil { presses[note.midi]?.hand = note.hand }
+                sheetNoteStates.missed.remove(noteIndex)
+                sheetNoteStates.hit.insert(noteIndex)
+                addHitMark(midi: note.midi, hand: note.hand, byPlayer: true)
+            case let .wrong(midi):
+                wrongFlashEnds[midi] = clock + Self.wrongFlashDuration
+                wrongFlashesStarted += 1
+                if rewindFrom == nil, rewindIsArmed {
+                    rewindFrom = mistakes.recordWrong(at: clock, songTime: session.songTime)
+                }
+            case let .missed(noteIndex):
+                if !sheetNoteStates.hit.contains(noteIndex) { sheetNoteStates.missed.insert(noteIndex) }
+            case .looped:
+                autoLit = [:]
+                releaseHeldKeys()
+                looped = true
+                timelineJumps += 1
+                Self.record("looped: loops=\(session.loopsCompleted)")
+            case let .finished(summary):
+                autoLit = [:]
+                finishedSummary = summary
+                finishedMode = session.settings.mode
+                silenceOutput()
+                report(summary)
+            }
+        }
+        // A loop starts its section again: what was hit or missed there is judged anew.
+        if looped { resyncSheetNoteStates() }
+        // After the loop, not inside it: the jump applies events of its own.
+        if let rewindFrom { rewind(firstWrong: rewindFrom) }
+        songTimeAfterLastEvents = session.songTime
+        settleBar(releasing: source == .time)
+    }
+
+    // MARK: Sustain
+
+    /// Sustain holds keys: the switch is on and the song has a bar line to hold them until (it takes
+    /// two bar starts to make one bar).
+    private var sustainIsActive: Bool {
+        sustainAutoNotes && song.bars.count >= 2
+    }
+
+    /// The bar the song time is in now. When it is not the bar of the last batch, the pedal changes:
+    /// every held key is let go. Only a batch from `session.advance` can cross a bar line by playing;
+    /// the others just note where the song is, so the next advance compares with the right bar.
+    private func settleBar(releasing: Bool) {
+        let time = session.songTime
+        let bar = song.bars.lastIndex { $0 <= time } ?? -1
+        if releasing && bar != barAfterLastEvents { releaseHeldKeys() }
+        barAfterLastEvents = bar
+    }
+
+    /// Sends the note-off of every held key, lowest key first, and forgets them.
+    private func releaseHeldKeys() {
+        guard !heldKeys.isEmpty else { return }
+        for midi in heldKeys.sorted() { output.noteOff(midi: midi) }
+        heldKeys = []
+    }
+
+    /// Silences the piano. That sends the note-off of the held keys too (the output remembers which
+    /// keys it switched on), so they are only forgotten here.
+    private func silenceOutput() {
+        output.allNotesOff()
+        if !heldKeys.isEmpty { heldKeys = [] }
+    }
+
+    /// Records a note sounding now, for the hit effect. Not while a finger drags through the song
+    /// (a drag passes many notes) and not in an `-autohit` run.
+    private func addHitMark(midi: Int, hand: Hand, byPlayer: Bool) {
+        guard !isScrubbing, !autohit else { return }
+        hitMarks.append(HitMark(midi: midi, hand: hand, time: clock, byPlayer: byPlayer))
+        hitMarksStarted += 1
+    }
+
+    // MARK: Rewind on mistakes
+
+    /// Wrong keys count towards a rewind: the switch is on, the player plays (not Listen), no countdown
+    /// runs, and this is not an `-autohit` run.
+    private var rewindIsArmed: Bool {
+        rewindOnMistakes && session.settings.mode != .listen && countdownEnds == nil && !autohit
+    }
+
+    /// Three wrong keys in three seconds, the first at song time `firstWrong`: the song goes back to
+    /// where the chosen method says (not before the loop's start, never forward), and a countdown
+    /// starts, except in My pace, where nothing moves until the player presses a key.
+    private func rewind(firstWrong: Double) {
+        silenceOutput()
+        let target = MistakeRewind.landing(
+            rewindMethod,
+            firstWrong: firstWrong,
+            songTime: session.songTime,
+            bars: song.bars,
+            songNotes: song.notes,
+            playerNotes: song.notes.filter { isPlayerNote($0) },
+            notBefore: settings.loop?.lowerBound
+        )
+        jump(to: target)
+        if session.settings.mode != .pace {
+            countdownEnds = clock + MistakeRewind.countdownSeconds
+        }
+        rewindCount += 1
+        Self.record("rewound: to=\(String(format: "%.2f", session.songTime)) count=\(rewindCount)")
+    }
+
+    /// Ends a countdown that is running and forgets the wrong keys so far.
+    private func cancelCountdown() {
+        countdownEnds = nil
+        mistakes.reset()
+    }
+
+    /// Whole seconds left of the countdown (4, 3, 2, 1), or nil when none runs.
+    var countdownSecondsLeft: Int? {
+        guard let countdownEnds else { return nil }
+        let left = countdownEnds - clock
+        guard left > 0 else { return nil }
+        return min(max(Int(left.rounded(.up)), 1), Int(MistakeRewind.countdownSeconds))
+    }
+
+    /// Reads which notes are hit or missed from the engine, for after song time jumped.
+    private func resyncSheetNoteStates() {
+        var states = SheetNoteStates()
+        for index in song.notes.indices {
+            switch session.status(ofNote: index) {
+            case .hit: states.hit.insert(index)
+            case .missed: states.missed.insert(index)
+            case .upcoming, .past: break
+            }
+        }
+        if states != sheetNoteStates { sheetNoteStates = states }
+    }
+
+    /// The hand of the note the app is starting on `midi`: the latest note of that key that has begun.
+    private func hand(ofAutoNote midi: Int) -> Hand {
+        let time = session.songTime
+        // After a jump back the earlier song time is ahead of now: then only the usual window counts.
+        let from = min(time, max(songTimeAfterLastEvents, time - 60)) - Self.autoNoteLookback
+        var best: Note?
+        for (_, note) in song.notes(overlapping: from...time) where note.midi == midi && note.start <= time {
+            if best == nil || note.start > best!.start { best = note }
+        }
+        return best?.hand ?? .right
+    }
+
+    private func report(_ summary: Summary) {
+        // The first form is the one earlier scripts look for; the second adds the mode, score and loops.
+        Self.record("finished: wrong=\(summary.wrongCount) hit=\(summary.hitCount) missed=\(summary.missCount) of \(summary.playerNoteCount)")
+        let score = String(format: "%.1f", summary.scorePercent)
+        Self.record(
+            "finished: mode=\(session.settings.mode.name) wrong=\(summary.wrongCount) hit=\(summary.hitCount) "
+                + "missed=\(summary.missCount) of \(summary.playerNoteCount) score=\(score) loops=\(session.loopsCompleted)"
+        )
+    }
+
+    /// One line to the system log and, in a debug build, to standard output.
+    private static func record(_ line: String) {
+        log.info("\(line, privacy: .public)")
+        #if DEBUG
+        print("[PianoApp] \(line)")
+        #endif
+    }
+
+    // MARK: For drawing
+
+    /// "Get ready", "Waiting for you", "Playing", "Paused", "Listening", "Score 87%" or "Finished".
+    var statusText: String {
+        let settings = session.settings
+        if session.isFinished { return "Finished" }
+        if awaitingStart { return "Ready" }
+        if countdownEnds != nil { return "Get ready" }
+        if session.isWaiting { return "Waiting for you" }
+        if !isPlaying { return "Paused" }
+        switch settings.mode {
+        case .wait, .pace: return "Playing"
+        case .listen: return "Listening"
+        case .inTime: return "Score \(Int(session.scorePercent.rounded()))%"
+        }
+    }
+
+    /// The keys the song is waiting for, with the hand and finger of the note behind each.
+    /// `PracticeSession.pendingKeys` only holds key numbers, so the notes are looked up here.
+    var pendingKeys: [PendingKey] {
+        let current = session
+        guard current.isWaiting else { return [] }
+        let wanted = current.pendingKeys
+        let time = current.songTime
+        var found: [Int: PendingKey] = [:]
+        for (index, note) in song.notes(overlapping: time...(time + Self.stepWindow)) {
+            guard note.start >= time - 1e-6,
+                  wanted.contains(note.midi),
+                  found[note.midi] == nil,
+                  current.status(ofNote: index) == .upcoming else { continue }
+            found[note.midi] = PendingKey(
+                midi: note.midi,
+                hand: note.hand,
+                finger: note.finger,
+                showsFinger: showsFinger(forNote: index)
+            )
+        }
+        return found.values.sorted { $0.midi < $1.midi }
+    }
+}
+
+// MARK: - For the UI tests
+
+extension PracticeModel {
+    /// One line with everything the UI tests check, as `name=value` pairs separated by spaces.
+    /// `-uitest` shows it as the value of the `test-state` accessibility element.
+    var testStateLine: String {
+        let current = session
+        let settings = current.settings
+        let loop = loopBars.map(\.text) ?? "-"
+        let flashing = wrongFlashEnds.values.filter { $0 > clock }.count
+        let autoHands = Set(autoLit.values).map { $0 == .left ? "L" : "R" }.sorted().joined(separator: ",")
+        let sheet: String
+        if !sheetRequested {
+            sheet = "none"
+        } else if let sheetLoad {
+            sheet = sheetLoad.ok ? "loaded:\(sheetLoad.mappedNotes ?? 0)" : "failed"
+        } else {
+            sheet = "loading"
+        }
+        let fields: [(String, String)] = [
+            ("mode", settings.mode.name),
+            ("hands", settings.hands.name),
+            ("speed", String(format: "%.2f", settings.speed)),
+            ("loop", loop),
+            ("view", display.name),
+            ("songTime", String(format: "%.2f", current.songTime)),
+            ("playing", isPlaying ? "true" : "false"),
+            ("waiting", current.isWaiting ? "true" : "false"),
+            ("finished", current.isFinished ? "true" : "false"),
+            ("wrong", "\(current.wrongCount)"),
+            ("hit", "\(current.hitCount)"),
+            ("missed", "\(current.missCount)"),
+            ("keyDowns", "\(keyDownCount)"),
+            ("pending", current.pendingKeys.sorted().map(String.init).joined(separator: ",")),
+            ("autoLit", "\(autoLit.count)"),
+            ("autoHands", autoHands),
+            ("wrongFlash", "\(flashing)"),
+            ("flashes", "\(wrongFlashesStarted)"),
+            ("letters", showNoteLetters ? "on" : "off"),
+            ("fingers", showFingerNumbers ? "on" : "off"),
+            ("fingerMode", fingerDisplay.rawValue),
+            ("sparks", "\(hitMarksStarted)"),
+            ("sheet", sheet),
+            ("summary", finishedSummary == nil ? "none" : "shown"),
+            ("scrubbing", isScrubbing ? "1" : "0"),
+            ("rewind", rewindOnMistakes ? "on" : "off"),
+            ("rewindMethod", rewindMethod.rawValue),
+            ("sustain", sustainAutoNotes ? "on" : "off"),
+            ("held", "\(heldKeys.count)"),
+            ("countdown", countdownSecondsLeft.map(String.init) ?? "-"),
+            ("rewinds", "\(rewindCount)"),
+            ("started", awaitingStart ? "false" : "true"),
+        ]
+        return fields.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+    }
+}
